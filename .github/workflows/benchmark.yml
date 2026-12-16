@@ -1,0 +1,29 @@
+name: Chronos benchmark
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/benchmark.yml'
+      - 'examples/benchmark.rs'
+      - 'benchmarks/**'
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          set -o pipefail
+          mkdir -p results
+          lscpu > results/environment.txt
+          rustc --version >> results/environment.txt
+          python3 --version >> results/environment.txt
+          python3 -c 'import sqlite3; print(sqlite3.sqlite_version)' >> results/environment.txt
+          cargo build --release --example benchmark
+          target/release/examples/benchmark "$RUNNER_TEMP/chronos.db" 1000000 | tee results/chronos.txt
+          python3 benchmarks/sqlite_baseline.py "$RUNNER_TEMP/sqlite.db" 1000000 | tee results/sqlite.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: results/
