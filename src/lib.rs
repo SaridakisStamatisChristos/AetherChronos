@@ -1,3 +1,4 @@
+pub mod disk_index;
 pub mod pages;
 pub mod sql;
 pub mod relational;
