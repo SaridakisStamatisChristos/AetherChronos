@@ -26,3 +26,5 @@ pub fn select(s:&Snapshot,name:&str,id:i64)->io::Result<Option<Vec<Value>>>{let 
 pub fn tables(s:&Snapshot)->io::Result<Vec<Table>>{catalog(s.get(CATALOG).as_deref().unwrap_or(&[]))}
 pub struct Relational<'a>{db:&'a Database}
 impl<'a> Relational<'a>{pub fn new(db:&'a Database)->Self{Self{db}}pub fn transaction(&self,branch:&str,f:impl FnOnce(&mut Transaction)->io::Result<()>)->io::Result<u64>{let mut tx=self.db.begin_branch(branch)?;f(&mut tx)?;self.db.commit(tx)}}
+
+pub fn select_at(db:&Database,s:&Snapshot,name:&str,id:i64)->io::Result<Option<Vec<Value>>>{let t=table(s.get(CATALOG),name)?;db.read_at(s.id,key(&t,id)?)?.map(|v|decode(&t,&v)).transpose()}
