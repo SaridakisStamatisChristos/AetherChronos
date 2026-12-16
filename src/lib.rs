@@ -1,3 +1,4 @@
+pub mod query;
 pub mod temporal;
 use std::{fs::{File,OpenOptions},io::{self,Read,Write,Seek,SeekFrom},path::Path,sync::{Arc,Mutex}};
 type Link=Option<Arc<Node>>;
