@@ -1,0 +1,2 @@
+use std::io::{self,BufRead,Write};
+fn main()->io::Result<()>{let path=std::env::args_os().nth(1).ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"usage: aetherchronos DATABASE"))?;let db=aetherchronos::Database::open(path)?;let mut sql=aetherchronos::sql::Sql::new(&db);let stdin=io::stdin();let mut stdout=io::stdout().lock();for line in stdin.lock().lines(){let line=line?;if line.trim()==".quit"{break}if line.trim().is_empty(){continue}match sql.execute(&line){Ok(v)=>writeln!(stdout,"{v:?}")?,Err(e)=>eprintln!("error: {e}")}stdout.flush()?;}Ok(())}
