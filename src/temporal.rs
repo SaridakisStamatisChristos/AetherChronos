@@ -3,15 +3,16 @@ use std::io;
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Assertion{pub from:i64,pub until:i64,pub value:Option<Vec<u8>>}
 fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"invalid temporal assertion")}
-fn decode(mut b:&[u8])->io::Result<Vec<Assertion>>{let mut out=Vec::new();while !b.is_empty(){if b.len()<21{return Err(invalid())}let from=i64::from_le_bytes(b[..8].try_into().unwrap());let until=i64::from_le_bytes(b[8..16].try_into().unwrap());let tag=b[16];let n=u32::from_le_bytes(b[17..21].try_into().unwrap()) as usize;b=&b[21..];if from>=until||n>b.len()||tag>1||(tag==0&&n!=0){return Err(invalid())}out.push(Assertion{from,until,value:if tag==1{Some(b[..n].to_vec())}else{None}});b=&b[n..];}Ok(out)}
+fn scan(mut b:&[u8],mut visit:impl FnMut(i64,i64,Option<&[u8]>))->io::Result<()>{while !b.is_empty(){if b.len()<21{return Err(invalid())}let from=i64::from_le_bytes(b[..8].try_into().unwrap());let until=i64::from_le_bytes(b[8..16].try_into().unwrap());let tag=b[16];let n=u32::from_le_bytes(b[17..21].try_into().unwrap()) as usize;b=&b[21..];if from>=until||n>b.len()||tag>1||(tag==0&&n!=0){return Err(invalid())}visit(from,until,if tag==1{Some(&b[..n])}else{None});b=&b[n..];}Ok(())}
+fn decode(b:&[u8])->io::Result<Vec<Assertion>>{let mut out=Vec::new();scan(b,|from,until,value|out.push(Assertion{from,until,value:value.map(|v|v.to_vec())}))?;Ok(out)}
 pub fn assert_valid(tx:&mut Transaction,key:u64,a:Assertion)->io::Result<()>{
  if a.from>=a.until{return Err(invalid())}
- let mut b=tx.get(key).map_or_else(Vec::new,|v|v.to_vec());decode(&b)?;
+ let mut b=tx.get(key).map_or_else(Vec::new,|v|v.to_vec());scan(&b,|_,_,_|{})?;
  let v=a.value.as_deref().unwrap_or(&[]);let n=u32::try_from(v.len()).map_err(|_|invalid())?;
  b.extend(a.from.to_le_bytes());b.extend(a.until.to_le_bytes());b.push(u8::from(a.value.is_some()));b.extend(n.to_le_bytes());b.extend(v);tx.put(key,b);Ok(())
 }
 pub fn assertions(s:&Snapshot,key:u64)->io::Result<Vec<Assertion>>{match s.get(key){Some(b)=>decode(&b),None=>Ok(Vec::new())}}
-pub fn valid_at(s:&Snapshot,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{Ok(assertions(s,key)?.into_iter().rev().find(|a|a.from<=time&&time<a.until).and_then(|a|a.value))}
+pub fn valid_at(s:&Snapshot,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{let mut result=None;if let Some(b)=s.get(key){scan(&b,|from,until,value|{if from<=time&&time<until{result=value.map(|v|v.to_vec());}})?;}Ok(result)}
 pub fn history(db:&Database,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{
  if from>until||until>db.latest_id(){return Err(invalid())}
  let mut previous=if from==0{Vec::new()}else{assertions(&db.snapshot(from-1).ok_or_else(invalid)?,key)?};let mut out=Vec::new();
@@ -28,3 +29,6 @@ pub fn branch_history(db:&Database,branch:&str,key:u64,from:u64,until:u64)->io::
  let mut active=std::collections::BTreeSet::new();let mut previous=from;let mut out:Vec<Assertion>=Vec::new();
  for(t,changes)in events{if previous<t{if let Some(&i)=active.last(){let x:&Assertion=&a[i];if let Some(last)=out.last_mut(){if last.until==previous&&last.value==x.value{last.until=t;}else{out.push(Assertion{from:previous,until:t,value:x.value.clone()});}}else{out.push(Assertion{from:previous,until:t,value:x.value.clone()});}}}for(add,i)in changes{if add{active.insert(i);}else{active.remove(&i);}}previous=t;}Ok(out)
  }
+
+#[cfg(test)]
+mod scan_tests {use super::*;#[test]fn rejects_truncated_history(){assert!(scan(&[0;20],|_,_,_|{}).is_err());}#[test]fn empty_history_is_valid(){assert!(scan(&[],|_,_,_|panic!("unexpected assertion")).is_ok());}}
