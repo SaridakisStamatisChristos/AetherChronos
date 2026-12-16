@@ -54,6 +54,8 @@ fn stage_batch<'a>(&mut self,mut root:u64,entries:impl IntoIterator<Item=(u128,&
 fn value_id(&mut self,mut root:u64,k:u128)->io::Result<u64>{while root!=0{let n=self.node(root)?;if k<n.k{root=n.l}else if k>n.k{root=n.r}else{return Ok(n.v)}}Ok(0)}
 fn store_chunks(&mut self,value:&[u8])->io::Result<u64>{let mut next=0;for chunk in value.rchunks(PAYLOAD-8){let mut b=u64::to_le_bytes(next).to_vec();b.extend(chunk);next=self.pages.append_buffered(4,&b)?;}if next==0{next=self.pages.append_buffered(4,&0u64.to_le_bytes())?;}Ok(next)}
 fn load_value(&mut self,id:u64)->io::Result<Vec<u8>>{
+ if id==0{return Err(bad())}let (kind,first)=self.pages.read(id)?;if kind==4&&first.len()>=8&&num(&first,0)==0{return Ok(first[8..].to_vec())}
+
  // Validate the reachable DAG once before expanding it. Checked lengths prevent
  // tiny malicious descriptor graphs from triggering exponential materialization.
  let mut lengths=std::collections::BTreeMap::<u64,usize>::new();let mut stack=vec![(id,false)];
