@@ -17,17 +17,17 @@ fn decode(t:&Table,mut b:&[u8])->io::Result<Vec<Value>>{let mut row=Vec::new();f
 pub fn create_table(tx:&mut Transaction,name:&str,columns:Vec<(String,Type)>)->io::Result<()>{
  if name.is_empty()||columns.first().map(|x|&x.1)!=Some(&Type::Int){return Err(bad())}
  let mut seen=std::collections::BTreeSet::new();if columns.iter().any(|(n,_)|n.is_empty()||!seen.insert(n)){return Err(bad())}
- let mut b=tx.get(CATALOG).map_or_else(Vec::new,|v|v.to_vec());let tables=catalog(&b)?;if tables.iter().any(|t|t.name==name){return Err(bad())}
- let id=u32::try_from(tables.len()+1).map_err(|_|bad())?;if id==u32::MAX{return Err(bad())}b.extend(id.to_le_bytes());write_string(&mut b,name)?;b.extend(u32::try_from(columns.len()).map_err(|_|bad())?.to_le_bytes());for(n,t)in columns{write_string(&mut b,&n)?;b.push(if t==Type::Int{0}else{1});}tx.put(CATALOG,b);Ok(())
+ let mut b=tx.get_ns(crate::REL|CATALOG as u128).map_or_else(Vec::new,|v|v.to_vec());let tables=catalog(&b)?;if tables.iter().any(|t|t.name==name){return Err(bad())}
+ let id=u32::try_from(tables.len()+1).map_err(|_|bad())?;if id==u32::MAX{return Err(bad())}b.extend(id.to_le_bytes());write_string(&mut b,name)?;b.extend(u32::try_from(columns.len()).map_err(|_|bad())?.to_le_bytes());for(n,t)in columns{write_string(&mut b,&n)?;b.push(if t==Type::Int{0}else{1});}tx.put_ns(crate::REL|CATALOG as u128,b);Ok(())
 }
-pub fn insert(tx:&mut Transaction,name:&str,row:Vec<Value>)->io::Result<()>{let t=table(tx.get(CATALOG),name)?;let id=match row.first(){Some(Value::Int(i))=>*i,_=>return Err(bad())};let k=key(&t,id)?;if tx.get(k).is_some(){return Err(io::Error::new(io::ErrorKind::AlreadyExists,"duplicate primary key"))}tx.put(k,encode(&t,&row)?);Ok(())}
-pub fn update(tx:&mut Transaction,name:&str,id:i64,column:&str,value:Value)->io::Result<()>{let t=table(tx.get(CATALOG),name)?;let k=key(&t,id)?;let mut row=decode(&t,&tx.get(k).ok_or_else(bad)?)?;let i=t.columns.iter().position(|(n,_)|n==column).ok_or_else(bad)?;if i==0{return Err(bad())}row[i]=value;tx.put(k,encode(&t,&row)?);Ok(())}
-pub fn select(s:&Snapshot,name:&str,id:i64)->io::Result<Option<Vec<Value>>>{let t=table(s.get(CATALOG),name)?;s.get(key(&t,id)?).map(|v|decode(&t,&v)).transpose()}
-pub fn tables(s:&Snapshot)->io::Result<Vec<Table>>{catalog(s.get(CATALOG).as_deref().unwrap_or(&[]))}
+pub fn insert(tx:&mut Transaction,name:&str,row:Vec<Value>)->io::Result<()>{let t=table(tx.get_ns(crate::REL|CATALOG as u128),name)?;let id=match row.first(){Some(Value::Int(i))=>*i,_=>return Err(bad())};let k=key(&t,id)?;if tx.get_ns(crate::REL|k as u128).is_some(){return Err(io::Error::new(io::ErrorKind::AlreadyExists,"duplicate primary key"))}tx.put_ns(crate::REL|k as u128,encode(&t,&row)?);Ok(())}
+pub fn update(tx:&mut Transaction,name:&str,id:i64,column:&str,value:Value)->io::Result<()>{let t=table(tx.get_ns(crate::REL|CATALOG as u128),name)?;let k=key(&t,id)?;let mut row=decode(&t,&tx.get_ns(crate::REL|k as u128).ok_or_else(bad)?)?;let i=t.columns.iter().position(|(n,_)|n==column).ok_or_else(bad)?;if i==0{return Err(bad())}row[i]=value;tx.put_ns(crate::REL|k as u128,encode(&t,&row)?);Ok(())}
+pub fn select(s:&Snapshot,name:&str,id:i64)->io::Result<Option<Vec<Value>>>{let t=table(s.get_ns(crate::REL|CATALOG as u128),name)?;s.get_ns(crate::REL|key(&t,id)? as u128).map(|v|decode(&t,&v)).transpose()}
+pub fn tables(s:&Snapshot)->io::Result<Vec<Table>>{catalog(s.get_ns(crate::REL|CATALOG as u128).as_deref().unwrap_or(&[]))}
 pub struct Relational<'a>{db:&'a Database}
 impl<'a> Relational<'a>{pub fn new(db:&'a Database)->Self{Self{db}}pub fn transaction(&self,branch:&str,f:impl FnOnce(&mut Transaction)->io::Result<()>)->io::Result<u64>{let mut tx=self.db.begin_branch(branch)?;f(&mut tx)?;self.db.commit(tx)}}
 
-pub fn select_at(db:&Database,s:&Snapshot,name:&str,id:i64)->io::Result<Option<Vec<Value>>>{let t=table(s.get(CATALOG),name)?;db.read_at(s.id,key(&t,id)?)?.map(|v|decode(&t,&v)).transpose()}
+pub fn select_at(db:&Database,s:&Snapshot,name:&str,id:i64)->io::Result<Option<Vec<Value>>>{let t=table(s.get_ns(crate::REL|CATALOG as u128),name)?;db.read_ns(s.id,crate::REL|key(&t,id)? as u128)?.map(|v|decode(&t,&v)).transpose()}
 
  // Merge append-only schemas by name, preserving existing IDs. Conflicting
  // definitions and independently allocated IDs are rejected, never aliased.
@@ -39,14 +39,14 @@ pub fn select_at(db:&Database,s:&Snapshot,name:&str,id:i64)->io::Result<Option<V
  let mut out=Vec::new();for t in a{out.extend(t.id.to_le_bytes());write_string(&mut out,&t.name)?;out.extend(u32::try_from(t.columns.len()).map_err(|_|bad())?.to_le_bytes());for(n,ty)in t.columns{write_string(&mut out,&n)?;out.push(if ty==Type::Int{0}else{1});}}Ok(Some(out))
  }
 
-pub fn scan(s:&Snapshot,name:&str)->io::Result<Vec<Vec<Value>>>{let t=table(s.get(CATALOG),name)?;let lo=u64::from(t.id)<<32;s.range(lo,lo|u64::from(u32::MAX)).into_iter().map(|(_,v)|decode(&t,&v)).collect()}
+pub fn scan(s:&Snapshot,name:&str)->io::Result<Vec<Vec<Value>>>{let t=table(s.get_ns(crate::REL|CATALOG as u128),name)?;let lo=u64::from(t.id)<<32;s.range_ns(crate::REL,lo,lo|u64::from(u32::MAX)).into_iter().map(|(_,v)|decode(&t,&v)).collect()}
 
 pub(crate) fn merge_schema_rows(base:&Snapshot,ours:&Snapshot,theirs:&Snapshot)->io::Result<(Vec<u8>,Vec<(u64,Vec<u8>)>,std::collections::BTreeSet<u64>)>{
  let original=tables(base)?;let mut target=tables(ours)?;let source=tables(theirs)?;let mut rows=Vec::new();let mut skip=std::collections::BTreeSet::new();
  for t in &original{if !target.contains(t)||!source.contains(t){return Err(bad())}}
  for t in source.iter().filter(|t|!original.contains(t)){
  let id=if let Some(existing)=target.iter().find(|x|x.name==t.name){if existing.columns!=t.columns{return Err(io::Error::other("incompatible schema definitions"))}existing.id}else{let id=target.iter().map(|x|x.id).max().unwrap_or(0).checked_add(1).filter(|x|*x<u32::MAX).ok_or_else(bad)?;let mut new=t.clone();new.id=id;target.push(new);id};
- let lo=u64::from(t.id)<<32;for(k,v)in theirs.range(lo,lo|u64::from(u32::MAX)){let dest=(u64::from(id)<<32)|(k&u64::from(u32::MAX));decode(t,&v)?;if let Some(old)=ours.get(dest){if old!=v{return Err(io::Error::other("conflicting independently created table row"))}}else{rows.push((dest,v.to_vec()));}skip.insert(k);}
+ let lo=u64::from(t.id)<<32;for(k,v)in theirs.range_ns(crate::REL,lo,lo|u64::from(u32::MAX)){let dest=(u64::from(id)<<32)|(k&u64::from(u32::MAX));decode(t,&v)?;if let Some(old)=ours.get_ns(crate::REL|dest as u128){if old!=v{return Err(io::Error::other("conflicting independently created table row"))}}else{rows.push((dest,v.to_vec()));}skip.insert(k);}
  }
  let mut out=Vec::new();target.sort_by_key(|t|t.id);for t in target{out.extend(t.id.to_le_bytes());write_string(&mut out,&t.name)?;out.extend(u32::try_from(t.columns.len()).map_err(|_|bad())?.to_le_bytes());for(n,ty)in t.columns{write_string(&mut out,&n)?;out.push(if ty==Type::Int{0}else{1});}}Ok((out,rows,skip))
 }

@@ -2,28 +2,28 @@ use crate::pages::{Pages,PAYLOAD};
 use std::io;
 fn bad()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"invalid disk index")}
 fn num(b:&[u8],i:usize)->u64{u64::from_le_bytes(b[i..i+8].try_into().unwrap())}
-#[derive(Clone,Copy)]struct Node{k:u64,v:u64,l:u64,r:u64,h:u64}
+#[derive(Clone,Copy)]struct Node{k:u128,v:u64,l:u64,r:u64,h:u64}
 pub struct DiskIndex{staged:Vec<Node>,staging:bool,cache:std::collections::BTreeMap<u64,Node>,pages:Pages, checkpoints:std::collections::BTreeMap<(u64,u64),Vec<u64>>}
 impl DiskIndex{
 pub fn open(path:impl AsRef<std::path::Path>)->io::Result<Self>{let mut pages=Pages::open(path)?;let mut checkpoints=std::collections::BTreeMap::<(u64,u64),Vec<u64>>::new();for id in 1..=pages.count(){if let Ok((5,b))=pages.read(id){if b.len()==24{let root=num(&b,16);if root<id{checkpoints.entry((num(&b,0),num(&b,8))).or_default().push(root);}}}}Ok(Self{staged:Vec::new(),staging:false,cache:std::collections::BTreeMap::new(),pages,checkpoints})}
-fn node(&mut self,id:u64)->io::Result<Node>{if id&(1<<63)!=0{return self.staged.get((id&!(1<<63)) as usize).copied().ok_or_else(bad)}if let Some(n)=self.cache.get(&id){return Ok(*n)}let(t,b)=self.pages.read(id)?;if t!=3||b.len()!=40{return Err(bad())}let n=Node{k:num(&b,0),v:num(&b,8),l:num(&b,16),r:num(&b,24),h:num(&b,32)};if n.v==0||n.v>=id||n.l>=id||n.r>=id||n.h==0||n.h>128{return Err(bad())}if self.cache.len()>=65536{self.cache.clear();}self.cache.insert(id,n);Ok(n)}
+fn node(&mut self,id:u64)->io::Result<Node>{if id&(1<<63)!=0{return self.staged.get((id&!(1<<63)) as usize).copied().ok_or_else(bad)}if let Some(n)=self.cache.get(&id){return Ok(*n)}let(t,b)=self.pages.read(id)?;if t!=3||b.len()!=48{return Err(bad())}let n=Node{k:u128::from_le_bytes(b[..16].try_into().unwrap()),v:num(&b,16),l:num(&b,24),r:num(&b,32),h:num(&b,40)};if n.v==0||n.v>=id||n.l>=id||n.r>=id||n.h==0||n.h>128{return Err(bad())}if self.cache.len()>=65536{self.cache.clear();}self.cache.insert(id,n);Ok(n)}
 fn height(&mut self,id:u64)->io::Result<u64>{if id==0{Ok(0)}else{Ok(self.node(id)?.h)}}
-fn save(&mut self,mut n:Node)->io::Result<u64>{n.h=1+self.height(n.l)?.max(self.height(n.r)?);if self.staging{let id=(1u64<<63)|self.staged.len() as u64;self.staged.push(n);return Ok(id)}let mut b=Vec::new();for x in [n.k,n.v,n.l,n.r,n.h]{b.extend(x.to_le_bytes())}self.pages.append_buffered(3,&b)}
+fn save(&mut self,mut n:Node)->io::Result<u64>{n.h=1+self.height(n.l)?.max(self.height(n.r)?);if self.staging{let id=(1u64<<63)|self.staged.len() as u64;self.staged.push(n);return Ok(id)}let mut b=n.k.to_le_bytes().to_vec();for x in [n.v,n.l,n.r,n.h]{b.extend(x.to_le_bytes())}self.pages.append_buffered(3,&b)}
 fn rotate_left(&mut self,mut n:Node)->io::Result<u64>{let mut r=self.node(n.r)?;n.r=r.l;r.l=self.save(n)?;self.save(r)}
 fn rotate_right(&mut self,mut n:Node)->io::Result<u64>{let mut l=self.node(n.l)?;n.l=l.r;l.r=self.save(n)?;self.save(l)}
-fn insert(&mut self,id:u64,k:u64,v:u64)->io::Result<u64>{if id==0{return self.save(Node{k,v,l:0,r:0,h:1})}let mut n=self.node(id)?;if k<n.k{n.l=self.insert(n.l,k,v)?}else if k>n.k{n.r=self.insert(n.r,k,v)?}else{n.v=v}let d=self.height(n.l)? as i64-self.height(n.r)? as i64;if d>1{let l=self.node(n.l)?;if self.height(l.r)?>self.height(l.l)?{n.l=self.rotate_left(l)?}return self.rotate_right(n)}if d< -1{let r=self.node(n.r)?;if self.height(r.l)?>self.height(r.r)?{n.r=self.rotate_right(r)?}return self.rotate_left(n)}self.save(n)}
-pub(crate) fn checkpoint<'a>(&mut self,version:u64,parent:u64,entries:impl IntoIterator<Item=(u64,&'a [u8])>)->io::Result<u64>{let entries:Vec<_>=entries.into_iter().collect();let candidates=self.checkpoints.get(&(version,parent)).cloned().unwrap_or_default();for root in candidates.into_iter().rev(){if self.matches_delta(parent,root,&entries).unwrap_or(false){return Ok(root)}}let root=self.stage_batch(parent,entries.iter().copied())?;let mut b=Vec::new();for n in [version,parent,root]{b.extend(n.to_le_bytes());}self.pages.append_buffered(5,&b)?;self.pages.flush()?;self.checkpoints.entry((version,parent)).or_default().push(root);Ok(root)}
+fn insert(&mut self,id:u64,k:u128,v:u64)->io::Result<u64>{if id==0{return self.save(Node{k,v,l:0,r:0,h:1})}let mut n=self.node(id)?;if k<n.k{n.l=self.insert(n.l,k,v)?}else if k>n.k{n.r=self.insert(n.r,k,v)?}else{n.v=v}let d=self.height(n.l)? as i64-self.height(n.r)? as i64;if d>1{let l=self.node(n.l)?;if self.height(l.r)?>self.height(l.l)?{n.l=self.rotate_left(l)?}return self.rotate_right(n)}if d< -1{let r=self.node(n.r)?;if self.height(r.l)?>self.height(r.r)?{n.r=self.rotate_right(r)?}return self.rotate_left(n)}self.save(n)}
+pub(crate) fn checkpoint<'a>(&mut self,version:u64,parent:u64,entries:impl IntoIterator<Item=(u128,&'a [u8])>)->io::Result<u64>{let entries:Vec<_>=entries.into_iter().collect();let candidates=self.checkpoints.get(&(version,parent)).cloned().unwrap_or_default();for root in candidates.into_iter().rev(){if self.matches_delta(parent,root,&entries).unwrap_or(false){return Ok(root)}}let root=self.stage_batch(parent,entries.iter().copied())?;let mut b=Vec::new();for n in [version,parent,root]{b.extend(n.to_le_bytes());}self.pages.append_buffered(5,&b)?;self.pages.flush()?;self.checkpoints.entry((version,parent)).or_default().push(root);Ok(root)}
 // Compare ordered streams, skipping identical immutable subtrees already
 // validated through the parent checkpoint. New nodes are checked locally.
 // Each stack item carries the exclusive upper bound of its subtree.
-fn expand(&mut self,stack:&mut Vec<(u64,bool,Option<u64>)>,lo:Option<u64>)->io::Result<()>{
+fn expand(&mut self,stack:&mut Vec<(u64,bool,Option<u128>)>,lo:Option<u128>)->io::Result<()>{
  let(id,emit,hi)=stack.pop().ok_or_else(bad)?;if emit{return Err(bad())}let n=self.node(id)?;
  if lo.is_some_and(|k|n.k<=k)||hi.is_some_and(|k|n.k>=k){return Err(bad())}
  let l=self.height(n.l)?;let r=self.height(n.r)?;if l.abs_diff(r)>1||n.h!=1+l.max(r){return Err(bad())}
  if n.r!=0{stack.push((n.r,false,hi))}stack.push((id,true,hi));if n.l!=0{stack.push((n.l,false,Some(n.k)))}Ok(())
 }
-fn matches_delta(&mut self,parent:u64,root:u64,entries:&[(u64,&[u8])])->io::Result<bool>{
- let mut pending:std::collections::BTreeMap<u64,&[u8]>=entries.iter().copied().collect();
+fn matches_delta(&mut self,parent:u64,root:u64,entries:&[(u128,&[u8])])->io::Result<bool>{
+ let mut pending:std::collections::BTreeMap<u128,&[u8]>=entries.iter().copied().collect();
  let mut a=Vec::new();let mut b=Vec::new();if parent!=0{a.push((parent,false,None))}if root!=0{b.push((root,false,None))}
  let mut last=None;
  loop{
@@ -39,17 +39,17 @@ fn matches_delta(&mut self,parent:u64,root:u64,entries:&[(u64,&[u8])])->io::Resu
  let old=match a.last(){Some(&(id,true,_))=>Some(self.node(id)?),_=>None};let new=match b.last(){Some(&(id,true,_))=>Some(self.node(id)?),_=>None};
  match(old,new){
  (None,None)=>return Ok(pending.is_empty()),
- (Some(o),Some(n)) if o.k==n.k=>{if last.is_some_and(|k|k>=n.k){return Ok(false)}last=Some(n.k);a.pop();b.pop();if let Some(v)=pending.remove(&n.k){if self.get(root,n.k)?.as_deref()!=Some(v){return Ok(false)}}else if o.v!=n.v&&self.get(parent,o.k)?!=self.get(root,n.k)?{return Ok(false)}},
- (o,Some(n)) if o.is_none_or(|o|n.k<o.k)=>{if last.is_some_and(|k|k>=n.k){return Ok(false)}last=Some(n.k);b.pop();let Some(v)=pending.remove(&n.k)else{return Ok(false)};if self.get(root,n.k)?.as_deref()!=Some(v){return Ok(false)}},
+ (Some(o),Some(n)) if o.k==n.k=>{if last.is_some_and(|k|k>=n.k){return Ok(false)}last=Some(n.k);a.pop();b.pop();if let Some(v)=pending.remove(&n.k){if self.get_ns(root,n.k)?.as_deref()!=Some(v){return Ok(false)}}else if o.v!=n.v&&self.get_ns(parent,o.k)?!=self.get_ns(root,n.k)?{return Ok(false)}},
+ (o,Some(n)) if o.is_none_or(|o|n.k<o.k)=>{if last.is_some_and(|k|k>=n.k){return Ok(false)}last=Some(n.k);b.pop();let Some(v)=pending.remove(&n.k)else{return Ok(false)};if self.get_ns(root,n.k)?.as_deref()!=Some(v){return Ok(false)}},
  _=>return Ok(false)
  }
  }
 }
 pub fn put(&mut self,root:u64,k:u64,value:&[u8])->io::Result<u64>{self.put_batch(root, std::iter::once((k,value)))}
-pub fn put_batch<'a>(&mut self,mut root:u64,entries:impl IntoIterator<Item=(u64,&'a [u8])>)->io::Result<u64>{root=self.stage_batch(root,entries)?;self.pages.flush()?;Ok(root)}
+pub fn put_batch<'a>(&mut self,mut root:u64,entries:impl IntoIterator<Item=(u64,&'a [u8])>)->io::Result<u64>{root=self.stage_batch(root,entries.into_iter().map(|(k,v)|(k as u128,v)))?;self.pages.flush()?;Ok(root)}
 fn materialize(&mut self,id:u64)->io::Result<u64>{if id&(1<<63)==0{return Ok(id)}let mut n=self.node(id)?;n.l=self.materialize(n.l)?;n.r=self.materialize(n.r)?;self.save(n)}
-fn stage_batch<'a>(&mut self,mut root:u64,entries:impl IntoIterator<Item=(u64,&'a [u8])>)->io::Result<u64>{self.staging=true;let result=(||{for(k,v)in entries{root=self.put_buffered(root,k,v)?;}Ok(root)})();self.staging=false;let result=result.and_then(|id|self.materialize(id));self.staged.clear();result}
-fn put_buffered(&mut self,root:u64,k:u64,value:&[u8])->io::Result<u64>{if value.len()>64*1024*1024{return Err(bad())}let mut next=0u64;for chunk in value.rchunks(PAYLOAD-8){let mut b=next.to_le_bytes().to_vec();b.extend(chunk);next=self.pages.append_buffered(4,&b)?;}if next==0{next=self.pages.append_buffered(4,&0u64.to_le_bytes())?;}self.insert(root,k,next)}
-pub fn get(&mut self,mut root:u64,k:u64)->io::Result<Option<Vec<u8>>>{while root!=0{let n=self.node(root)?;if k<n.k{root=n.l}else if k>n.k{root=n.r}else{let mut id=n.v;let mut out=Vec::new();while id!=0{let(t,b)=self.pages.read(id)?;if t!=4||b.len()<8{return Err(bad())}let next=num(&b,0);if next>=id||out.len()+b.len()-8>64*1024*1024{return Err(bad())}out.extend(&b[8..]);id=next;}return Ok(Some(out))}}Ok(None)}
+fn stage_batch<'a>(&mut self,mut root:u64,entries:impl IntoIterator<Item=(u128,&'a [u8])>)->io::Result<u64>{self.staging=true;let result=(||{for(k,v)in entries{root=self.put_buffered(root,k,v)?;}Ok(root)})();self.staging=false;let result=result.and_then(|id|self.materialize(id));self.staged.clear();result}
+fn put_buffered(&mut self,root:u64,k:u128,value:&[u8])->io::Result<u64>{if value.len()>64*1024*1024{return Err(bad())}let mut next=0u64;for chunk in value.rchunks(PAYLOAD-8){let mut b=next.to_le_bytes().to_vec();b.extend(chunk);next=self.pages.append_buffered(4,&b)?;}if next==0{next=self.pages.append_buffered(4,&0u64.to_le_bytes())?;}self.insert(root,k,next)}
+pub fn get(&mut self,root:u64,k:u64)->io::Result<Option<Vec<u8>>>{self.get_ns(root,k as u128)} pub(crate) fn get_ns(&mut self,mut root:u64,k:u128)->io::Result<Option<Vec<u8>>>{while root!=0{let n=self.node(root)?;if k<n.k{root=n.l}else if k>n.k{root=n.r}else{let mut id=n.v;let mut out=Vec::new();while id!=0{let(t,b)=self.pages.read(id)?;if t!=4||b.len()<8{return Err(bad())}let next=num(&b,0);if next>=id||out.len()+b.len()-8>64*1024*1024{return Err(bad())}out.extend(&b[8..]);id=next;}return Ok(Some(out))}}Ok(None)}
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn historical_roots(){let p=std::env::temp_dir().join(format!("chronos-index-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let (old,root)={let mut d=DiskIndex::open(&p).unwrap();let mut root=0;for k in 0..32{root=d.put(root,k,&k.to_le_bytes()).unwrap();}let old=root;let large=vec![9;10000];root=d.put_batch(root,[(15,large.as_slice()),(33,b"batch".as_slice())]).unwrap();(old,root)};let mut d=DiskIndex::open(&p).unwrap();for k in 0u64..32{assert_eq!(d.get(old,k).unwrap(),Some(k.to_le_bytes().to_vec()));}assert_eq!(d.get(root,15).unwrap(),Some(vec![9;10000]));assert_eq!(d.get(root,33).unwrap(),Some(b"batch".to_vec()));assert_eq!(d.get(old,33).unwrap(),None);assert_eq!(d.get(root,99).unwrap(),None);drop(d);std::fs::remove_file(p).unwrap();}}

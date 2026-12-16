@@ -7,25 +7,25 @@ fn scan<'a>(mut b:&'a [u8],mut visit:impl FnMut(i64,i64,Option<&'a [u8]>))->io::
 fn decode(b:&[u8])->io::Result<Vec<Assertion>>{let mut out=Vec::new();scan(b,|from,until,value|out.push(Assertion{from,until,value:value.map(|v|v.to_vec())}))?;Ok(out)}
 pub fn assert_valid(tx:&mut Transaction,key:u64,a:Assertion)->io::Result<()>{
  if a.from>=a.until{return Err(invalid())}
- let previous=tx.get(key);if let Some(b)=&previous{scan(b,|_,_,_|{})?;}
+ let previous=tx.get_ns(crate::TEMP|key as u128);if let Some(b)=&previous{scan(b,|_,_,_|{})?;}
  let v=a.value.as_deref().unwrap_or(&[]);let n=u32::try_from(v.len()).map_err(|_|invalid())?;
  let old_len=previous.as_ref().map_or(0,|b|b.len());let capacity=old_len.checked_add(21).and_then(|n|n.checked_add(v.len())).ok_or_else(invalid)?;let mut b=Vec::new();b.try_reserve_exact(capacity).map_err(|_|io::Error::other("temporal assertion allocation failed"))?;if let Some(previous)=previous{b.extend_from_slice(&previous);}
- b.extend(a.from.to_le_bytes());b.extend(a.until.to_le_bytes());b.push(u8::from(a.value.is_some()));b.extend(n.to_le_bytes());b.extend(v);tx.put(key,b);Ok(())
+ b.extend(a.from.to_le_bytes());b.extend(a.until.to_le_bytes());b.push(u8::from(a.value.is_some()));b.extend(n.to_le_bytes());b.extend(v);tx.put_ns(crate::TEMP|key as u128,b);Ok(())
 }
-pub fn assertions(s:&Snapshot,key:u64)->io::Result<Vec<Assertion>>{match s.get(key){Some(b)=>decode(&b),None=>Ok(Vec::new())}}
-pub fn valid_at(s:&Snapshot,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{if let Some(b)=s.get(key){let mut result=None;scan(&b,|from,until,value|{if from<=time&&time<until{result=value;}})?;Ok(result.map(|v|v.to_vec()))}else{Ok(None)}}
+pub fn assertions(s:&Snapshot,key:u64)->io::Result<Vec<Assertion>>{match s.get_ns(crate::TEMP|key as u128){Some(b)=>decode(&b),None=>Ok(Vec::new())}}
+pub fn valid_at(s:&Snapshot,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{if let Some(b)=s.get_ns(crate::TEMP|key as u128){let mut result=None;scan(&b,|from,until,value|{if from<=time&&time<until{result=value;}})?;Ok(result.map(|v|v.to_vec()))}else{Ok(None)}}
 pub fn history(db:&Database,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{
  if from>until||until>db.latest_id(){return Err(invalid())}
- let mut previous=if from==0{None}else{db.snapshot(from-1).ok_or_else(invalid)?.get(key)};if let Some(b)=&previous{scan(b,|_,_,_|{})?;}let mut out=Vec::new();
- for id in from..=until{let raw=db.snapshot(id).ok_or_else(invalid)?.get(key);if raw==previous{continue}let a=match &raw{Some(b)=>decode(b)?,None=>Vec::new()};if !(a.is_empty()&&previous.as_ref().map_or(true,|b|b.is_empty())){out.push((id,a));}previous=raw;}Ok(out)
+ let mut previous=if from==0{None}else{db.snapshot(from-1).ok_or_else(invalid)?.get_ns(crate::TEMP|key as u128)};if let Some(b)=&previous{scan(b,|_,_,_|{})?;}let mut out=Vec::new();
+ for id in from..=until{let raw=db.snapshot(id).ok_or_else(invalid)?.get_ns(crate::TEMP|key as u128);if raw==previous{continue}let a=match &raw{Some(b)=>decode(b)?,None=>Vec::new()};if !(a.is_empty()&&previous.as_ref().map_or(true,|b|b.is_empty())){out.push((id,a));}previous=raw;}Ok(out)
 }
 
-pub fn branch_history(db:&Database,branch:&str,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{if from>until||until>db.latest_id(){return Err(invalid())}let mut previous_raw:Option<std::sync::Arc<[u8]>>=None;let mut out=Vec::new();for id in db.lineage(branch)?{if id>until{break}let snap=db.snapshot(id).ok_or_else(invalid)?;let raw=snap.get(key);if raw==previous_raw{continue}let a=match &raw{Some(v)=>decode(v)?,None=>Vec::new()};if id>=from&&!(a.is_empty()&&previous_raw.as_ref().map_or(true,|b|b.is_empty())){out.push((id,a));}previous_raw=raw;}Ok(out)}
+pub fn branch_history(db:&Database,branch:&str,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{if from>until||until>db.latest_id(){return Err(invalid())}let mut previous_raw:Option<std::sync::Arc<[u8]>>=None;let mut out=Vec::new();for id in db.lineage(branch)?{if id>until{break}let snap=db.snapshot(id).ok_or_else(invalid)?;let raw=snap.get_ns(crate::TEMP|key as u128);if raw==previous_raw{continue}let a=match &raw{Some(v)=>decode(v)?,None=>Vec::new()};if id>=from&&!(a.is_empty()&&previous_raw.as_ref().map_or(true,|b|b.is_empty())){out.push((id,a));}previous_raw=raw;}Ok(out)}
 
  /// Return disjoint effective intervals, applying later assertions first.
  /// The result preserves tombstones and excludes unasserted gaps.
  pub fn effective_intervals(s:&Snapshot,key:u64,from:i64,until:i64)->io::Result<Vec<Assertion>>{
- if from>=until{return Err(invalid())}let raw=s.get(key);let mut a=Vec::new();if let Some(b)=&raw{scan(b,|l,r,value|{if l<until&&from<r{a.push((l,r,value));}})?;}let mut events=std::collections::BTreeMap::<i64,Vec<(bool,usize)>>::new();
+ if from>=until{return Err(invalid())}let raw=s.get_ns(crate::TEMP|key as u128);let mut a=Vec::new();if let Some(b)=&raw{scan(b,|l,r,value|{if l<until&&from<r{a.push((l,r,value));}})?;}let mut events=std::collections::BTreeMap::<i64,Vec<(bool,usize)>>::new();
  for(i,x)in a.iter().enumerate(){let l=x.0.max(from);let r=x.1.min(until);if l<r{events.entry(l).or_default().push((true,i));events.entry(r).or_default().push((false,i));}}
  let mut active=std::collections::BTreeSet::<usize>::new();let mut previous=from;let mut out:Vec<Assertion>=Vec::new();
  for(t,changes)in events{if previous<t{if let Some(&i)=active.last(){let x:&(i64,i64,Option<&[u8]>)=&a[i];if let Some(last)=out.last_mut(){if last.until==previous&&last.value.as_deref()==x.2{last.until=t;}else{out.push(Assertion{from:previous,until:t,value:x.2.map(|v|v.to_vec())});}}else{out.push(Assertion{from:previous,until:t,value:x.2.map(|v|v.to_vec())});}}}for(add,i)in changes{if add{active.insert(i);}else{active.remove(&i);}}previous=t;}Ok(out)
