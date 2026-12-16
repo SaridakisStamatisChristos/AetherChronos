@@ -7,10 +7,10 @@ fn scan<'a>(mut b:&'a [u8],mut visit:impl FnMut(i64,i64,Option<&'a [u8]>))->io::
 fn decode(b:&[u8])->io::Result<Vec<Assertion>>{let mut out=Vec::new();scan(b,|from,until,value|out.push(Assertion{from,until,value:value.map(|v|v.to_vec())}))?;Ok(out)}
 pub fn assert_valid(tx:&mut Transaction,key:u64,a:Assertion)->io::Result<()>{
  if a.from>=a.until{return Err(invalid())}
- let previous=tx.get_ns(crate::TEMP|key as u128);if let Some(b)=&previous{scan(b,|_,_,_|{})?;}
  let v=a.value.as_deref().unwrap_or(&[]);let n=u32::try_from(v.len()).map_err(|_|invalid())?;
- let old_len=previous.as_ref().map_or(0,|b|b.len());let capacity=old_len.checked_add(21).and_then(|n|n.checked_add(v.len())).ok_or_else(invalid)?;let mut b=Vec::new();b.try_reserve_exact(capacity).map_err(|_|io::Error::other("temporal assertion allocation failed"))?;if let Some(previous)=previous{b.extend_from_slice(&previous);}
- b.extend(a.from.to_le_bytes());b.extend(a.until.to_le_bytes());b.push(u8::from(a.value.is_some()));b.extend(n.to_le_bytes());b.extend(v);tx.put_ns(crate::TEMP|key as u128,b);Ok(())
+ let mut b=Vec::new();b.try_reserve_exact(21usize.checked_add(v.len()).ok_or_else(invalid)?).map_err(|_|io::Error::other("temporal assertion allocation failed"))?;
+ b.extend(a.from.to_le_bytes());b.extend(a.until.to_le_bytes());b.push(u8::from(a.value.is_some()));b.extend(n.to_le_bytes());b.extend(v);tx.append_ns(crate::TEMP|key as u128,&b)
+
 }
 pub fn assertions(s:&Snapshot,key:u64)->io::Result<Vec<Assertion>>{match s.get_ns(crate::TEMP|key as u128){Some(b)=>decode(&b),None=>Ok(Vec::new())}}
 pub fn valid_at(s:&Snapshot,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{if let Some(b)=s.get_ns(crate::TEMP|key as u128){let mut result=None;scan(&b,|from,until,value|{if from<=time&&time<until{result=value;}})?;Ok(result.map(|v|v.to_vec()))}else{Ok(None)}}
