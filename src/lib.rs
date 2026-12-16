@@ -21,35 +21,46 @@ const LIMIT:usize=64*1024*1024;
 #[derive(Clone,Debug)]
 pub struct Snapshot{pub id:u64,root:Link}
 impl Snapshot{pub fn get(&self,key:u64)->Option<Arc<[u8]>>{get(&self.root,key)}}
-struct State{file:File,versions:Vec<Snapshot>,poisoned:bool}
-pub struct Database{state:Mutex<State>}
-pub struct Transaction{base:Snapshot,writes:std::collections::BTreeMap<u64,Arc<[u8]>>}
+use std::collections::{BTreeMap,BTreeSet};
+struct State{file:File,versions:Vec<Snapshot>,parents:Vec<Vec<u64>>,branches:BTreeMap<String,u64>,poisoned:bool}
+pub struct Database{state:Mutex<State>,identity:Arc<()>}
+pub struct Transaction{base:Snapshot,branch:String,identity:Arc<()>,writes:BTreeMap<u64,Arc<[u8]>>}
 impl Transaction{pub fn get(&self,k:u64)->Option<Arc<[u8]>>{self.writes.get(&k).cloned().or_else(||self.base.get(k))}pub fn put(&mut self,k:u64,v:Vec<u8>){self.writes.insert(k,v.into());}}
-fn decode(mut b:&[u8],mut root:Link)->io::Result<Link>{while !b.is_empty(){if b.len()<12{return Err(bad())}let k=u64::from_le_bytes(b[..8].try_into().unwrap());let n=u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;b=&b[12..];if n>b.len(){return Err(bad())}root=put(&root,k,Arc::from(&b[..n]));b=&b[n..];}Ok(root)}
+fn take<'a>(b:&mut &'a [u8],n:usize)->io::Result<&'a [u8]>{if n>b.len(){return Err(bad())}let (a,r)=b.split_at(n);*b=r;Ok(a)}
+fn u64read(b:&mut &[u8])->io::Result<u64>{Ok(u64::from_le_bytes(take(b,8)?.try_into().unwrap()))}
+fn name(b:&mut &[u8])->io::Result<String>{let n=take(b,1)?[0] as usize;let s=std::str::from_utf8(take(b,n)?).map_err(|_|bad())?;if s.is_empty(){return Err(bad())}Ok(s.to_owned())}
+fn header(tag:u8,branch:&str)->io::Result<Vec<u8>>{if branch.is_empty()||branch.len()>255{return Err(bad())}let mut b=vec![tag,branch.len() as u8];b.extend(branch.as_bytes());Ok(b)}
+fn apply(s:&mut State,mut b:&[u8])->io::Result<()>{
+ let tag=take(&mut b,1)?[0];let branch=name(&mut b)?;let parent=u64read(&mut b)?;
+ let base=s.versions.get(usize::try_from(parent).map_err(|_|bad())?).ok_or_else(bad)?.clone();
+ if tag==1{if !b.is_empty()||s.branches.contains_key(&branch){return Err(bad())}s.branches.insert(branch,parent);return Ok(())}
+ if tag!=0&&tag!=2{return Err(bad())}if s.branches.get(&branch)!=Some(&parent){return Err(bad())}
+ let mut parents=vec![parent];if tag==2{let p=u64read(&mut b)?;if p>=s.versions.len() as u64{return Err(bad())}parents.push(p);}
+ let mut root=base.root;while !b.is_empty(){let k=u64read(&mut b)?;let n=u32::from_le_bytes(take(&mut b,4)?.try_into().unwrap()) as usize;root=put(&root,k,Arc::from(take(&mut b,n)?));}
+ let id=s.versions.len() as u64;s.versions.push(Snapshot{id,root});s.parents.push(parents);s.branches.insert(branch,id);Ok(())
+}
+fn persist(s:&mut State,b:&[u8])->io::Result<()>{if s.poisoned{return Err(io::Error::other("reopen after failed write"))}if b.len()>LIMIT{return Err(bad())}let mut frame=Vec::new();frame.extend((b.len() as u32).to_le_bytes());frame.extend(crc(b).to_le_bytes());frame.extend(b);if let Err(e)=s.file.write_all(&frame).and_then(|_|s.file.sync_all()){s.poisoned=true;return Err(e)}if let Err(e)=apply(s,b){s.poisoned=true;return Err(e)}Ok(())}
+fn encode(b:&mut Vec<u8>,k:u64,v:&[u8])->io::Result<()>{if v.len()>LIMIT-12||b.len()>LIMIT-12-v.len(){return Err(bad())}b.extend(k.to_le_bytes());b.extend((v.len() as u32).to_le_bytes());b.extend(v);Ok(())}
+fn keys(t:&Link,out:&mut BTreeSet<u64>){if let Some(n)=t{keys(&n.left,out);out.insert(n.key);keys(&n.right,out);}}
+fn ancestors(s:&State,id:u64)->BTreeSet<u64>{let mut seen=BTreeSet::new();let mut stack=vec![id];while let Some(i)=stack.pop(){if seen.insert(i){stack.extend(&s.parents[i as usize]);}}seen}
+#[derive(Clone,Copy,Debug)]pub enum Resolution{Reject,Ours,Theirs}
 impl Database{
- // Exclusive ownership of the path by one Database instance is required.
  pub fn open(path:impl AsRef<Path>)->io::Result<Self>{
  let mut file=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
- if file.metadata()?.len()==0{file.write_all(b"CHRONOS1")?;file.sync_all()?;}
- let mut magic=[0;8];file.read_exact(&mut magic)?;if &magic!=b"CHRONOS1"{return Err(bad())}
- let mut versions=vec![Snapshot{id:0,root:None}];let end=file.metadata()?.len();
- loop{let start=file.stream_position()?;if start==end{break}if end-start<8{file.set_len(start)?;file.sync_all()?;break}
- let mut head=[0;8];file.read_exact(&mut head)?;let n=u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;if n>LIMIT{return Err(bad())}
- if end-start-8<n as u64{file.set_len(start)?;file.sync_all()?;break}
- let mut b=vec![0;n];file.read_exact(&mut b)?;if crc(&b)!=u32::from_le_bytes(head[4..].try_into().unwrap()){return Err(bad())}
- let root=decode(&b,versions.last().unwrap().root.clone())?;versions.push(Snapshot{id:versions.len() as u64,root});}
- file.seek(SeekFrom::End(0))?;Ok(Self{state:Mutex::new(State{file,versions,poisoned:false})})
+ if file.metadata()?.len()==0{file.write_all(b"CHRONOS2")?;file.sync_all()?;}
+ let mut magic=[0;8];file.read_exact(&mut magic)?;if &magic!=b"CHRONOS2"{return Err(bad())}
+ let end=file.metadata()?.len();let mut s=State{file,versions:vec![Snapshot{id:0,root:None}],parents:vec![vec![]],branches:BTreeMap::from([("main".into(),0)]),poisoned:false};
+ loop{let start=s.file.stream_position()?;if start==end{break}if end-start<8{s.file.set_len(start)?;s.file.sync_all()?;break}let mut head=[0;8];s.file.read_exact(&mut head)?;let n=u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;if n>LIMIT{return Err(bad())}if end-start-8<n as u64{s.file.set_len(start)?;s.file.sync_all()?;break}let mut b=vec![0;n];s.file.read_exact(&mut b)?;if crc(&b)!=u32::from_le_bytes(head[4..].try_into().unwrap()){return Err(bad())}apply(&mut s,&b)?;}
+ s.file.seek(SeekFrom::End(0))?;Ok(Self{state:Mutex::new(s),identity:Arc::new(())})
  }
  pub fn snapshot(&self,id:u64)->Option<Snapshot>{self.state.lock().unwrap().versions.get(usize::try_from(id).ok()?).cloned()}
- pub fn current(&self)->Snapshot{self.state.lock().unwrap().versions.last().unwrap().clone()}
- pub fn begin(&self)->Transaction{Transaction{base:self.current(),writes:Default::default()}}
- pub fn commit(&self,tx:Transaction)->io::Result<u64>{
- let mut s=self.state.lock().unwrap();if s.poisoned{return Err(io::Error::other("reopen after failed write"))}
- let current=s.versions.last().unwrap();if !s.versions.get(tx.base.id as usize).is_some_and(|v|match (&v.root,&tx.base.root){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false}){return Err(io::Error::other("foreign snapshot"))}
- for &k in tx.writes.keys(){if !match (current.get(k),tx.base.get(k)){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(&a,&b),_=>false}{return Err(io::Error::other("write conflict"))}}
- let mut b=Vec::new();let mut root=current.root.clone();for (k,v) in tx.writes{if v.len()>LIMIT-12 || b.len()>LIMIT-12-v.len(){return Err(io::Error::other("transaction too large"))}b.extend(k.to_le_bytes());b.extend((v.len() as u32).to_le_bytes());b.extend(v.as_ref());root=put(&root,k,v);}
- let mut frame=Vec::with_capacity(b.len()+8);frame.extend((b.len() as u32).to_le_bytes());frame.extend(crc(&b).to_le_bytes());frame.extend(b);
- if let Err(e)=s.file.write_all(&frame).and_then(|_|s.file.sync_all()){s.poisoned=true;return Err(e)}
- let id=s.versions.len() as u64;s.versions.push(Snapshot{id,root});Ok(id)
- }
+ pub fn latest_id(&self)->u64{self.state.lock().unwrap().versions.len() as u64-1}
+ pub fn branch_snapshot(&self,branch:&str)->Option<Snapshot>{let s=self.state.lock().unwrap();Some(s.versions[*s.branches.get(branch)? as usize].clone())}
+ pub fn current(&self)->Snapshot{self.branch_snapshot("main").unwrap()}
+ pub fn begin(&self)->Transaction{self.begin_branch("main").unwrap()}
+ pub fn begin_branch(&self,branch:&str)->io::Result<Transaction>{Ok(Transaction{base:self.branch_snapshot(branch).ok_or_else(bad)?,branch:branch.into(),identity:self.identity.clone(),writes:BTreeMap::new()})}
+ pub fn create_branch(&self,branch:&str,from:u64)->io::Result<()>{let mut s=self.state.lock().unwrap();if s.branches.contains_key(branch)||from>=s.versions.len() as u64{return Err(bad())}let mut b=header(1,branch)?;b.extend(from.to_le_bytes());persist(&mut s,&b)}
+ pub fn commit(&self,tx:Transaction)->io::Result<u64>{let mut s=self.state.lock().unwrap();if !Arc::ptr_eq(&self.identity,&tx.identity){return Err(io::Error::other("foreign transaction"))}let parent=*s.branches.get(&tx.branch).ok_or_else(bad)?;let current=&s.versions[parent as usize];for &k in tx.writes.keys(){if !match(current.get(k),tx.base.get(k)){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(&a,&b),_=>false}{return Err(io::Error::other("write conflict"))}}let mut b=header(0,&tx.branch)?;b.extend(parent.to_le_bytes());for(k,v)in tx.writes{encode(&mut b,k,&v)?;}persist(&mut s,&b)?;Ok(s.versions.len() as u64-1)}
+ pub fn merge(&self,source:&str,target:&str,resolution:Resolution)->io::Result<u64>{let mut s=self.state.lock().unwrap();let a=*s.branches.get(target).ok_or_else(bad)?;let b=*s.branches.get(source).ok_or_else(bad)?;let aa=ancestors(&s,a);let bb=ancestors(&s,b);let common:Vec<_>=aa.intersection(&bb).copied().collect();let mut maximal=Vec::new();for &i in common.iter().rev(){if !maximal.iter().any(|&j|ancestors(&s,j).contains(&i)){maximal.push(i);}}if maximal.len()!=1{return Err(io::Error::other("ambiguous merge base"))}let base=&s.versions[maximal[0] as usize];let ours=&s.versions[a as usize];let theirs=&s.versions[b as usize];let mut all=BTreeSet::new();keys(&ours.root,&mut all);keys(&theirs.root,&mut all);let mut frame=header(2,target)?;frame.extend(a.to_le_bytes());frame.extend(b.to_le_bytes());for k in all{let(x,y,z)=(base.get(k),ours.get(k),theirs.get(k));if y==z||z==x{continue}if y!=x{match resolution{Resolution::Reject=>return Err(io::Error::other(format!("merge conflict at key {k}"))),Resolution::Ours=>continue,Resolution::Theirs=>{}}}if let Some(v)=z{encode(&mut frame,k,&v)?;}}persist(&mut s,&frame)?;Ok(s.versions.len() as u64-1)}
+ pub fn diff(&self,a:u64,b:u64)->io::Result<Vec<(u64,Option<Arc<[u8]>>,Option<Arc<[u8]>>)>>{let a=self.snapshot(a).ok_or_else(bad)?;let b=self.snapshot(b).ok_or_else(bad)?;let mut all=BTreeSet::new();keys(&a.root,&mut all);keys(&b.root,&mut all);Ok(all.into_iter().filter_map(|k|{let x=a.get(k);let y=b.get(k);if x==y{None}else{Some((k,x,y))}}).collect())}
 }
