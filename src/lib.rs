@@ -27,7 +27,7 @@ const LIMIT:usize=64*1024*1024;
 pub struct Snapshot{pub id:u64,root:Link}
 impl Snapshot{pub fn get(&self,key:u64)->Option<Arc<[u8]>>{get(&self.root,key)}}
 use std::collections::{BTreeMap,BTreeSet};
-struct State{file:File,versions:Vec<Snapshot>,parents:Vec<Vec<u64>>,branches:BTreeMap<String,u64>,poisoned:bool}
+struct State{disk:Option<disk_index::DiskIndex>,roots:Vec<u64>,file:File,versions:Vec<Snapshot>,parents:Vec<Vec<u64>>,branches:BTreeMap<String,u64>,poisoned:bool}
 pub struct Database{state:Mutex<State>,identity:Arc<()>}
 pub struct Transaction{base:Snapshot,branch:String,identity:Arc<()>,writes:BTreeMap<u64,Arc<[u8]>>}
 impl Transaction{pub fn get(&self,k:u64)->Option<Arc<[u8]>>{self.writes.get(&k).cloned().or_else(||self.base.get(k))}pub fn put(&mut self,k:u64,v:Vec<u8>){self.writes.insert(k,v.into());}}
@@ -41,8 +41,8 @@ fn apply(s:&mut State,mut b:&[u8])->io::Result<()>{
  if tag==1{if !b.is_empty()||s.branches.contains_key(&branch){return Err(bad())}s.branches.insert(branch,parent);return Ok(())}
  if tag!=0&&tag!=2{return Err(bad())}if s.branches.get(&branch)!=Some(&parent){return Err(bad())}
  let mut parents=vec![parent];if tag==2{let p=u64read(&mut b)?;if p>=s.versions.len() as u64{return Err(bad())}parents.push(p);}
- let mut root=base.root;while !b.is_empty(){let k=u64read(&mut b)?;let n=u32::from_le_bytes(take(&mut b,4)?.try_into().unwrap()) as usize;root=put(&root,k,Arc::from(take(&mut b,n)?));}
- let id=s.versions.len() as u64;s.versions.push(Snapshot{id,root});s.parents.push(parents);s.branches.insert(branch,id);Ok(())
+ let mut root=base.root;let mut changes=Vec::new();while !b.is_empty(){let k=u64read(&mut b)?;let n=u32::from_le_bytes(take(&mut b,4)?.try_into().unwrap()) as usize;let v=take(&mut b,n)?;changes.push((k,v));root=put(&root,k,Arc::from(v));}
+ let id=s.versions.len() as u64;let diskroot=if let Some(d)=s.disk.as_mut(){match d.put_batch(s.roots[parent as usize],changes){Ok(r)=>r,Err(_)=>{s.disk=None;0}}}else{0};s.roots.push(diskroot);s.versions.push(Snapshot{id,root});s.parents.push(parents);s.branches.insert(branch,id);Ok(())
 }
 fn persist(s:&mut State,b:&[u8])->io::Result<()>{if s.poisoned{return Err(io::Error::other("reopen after failed write"))}if b.len()>LIMIT{return Err(bad())}let mut frame=Vec::new();frame.extend((b.len() as u32).to_le_bytes());frame.extend(crc(b).to_le_bytes());frame.extend(b);if let Err(e)=s.file.write_all(&frame).and_then(|_|s.file.sync_all()){s.poisoned=true;return Err(e)}if let Err(e)=apply(s,b){s.poisoned=true;return Err(e)}Ok(())}
 fn encode(b:&mut Vec<u8>,k:u64,v:&[u8])->io::Result<()>{if v.len()>LIMIT-12||b.len()>LIMIT-12-v.len(){return Err(bad())}b.extend(k.to_le_bytes());b.extend((v.len() as u32).to_le_bytes());b.extend(v);Ok(())}
@@ -51,15 +51,17 @@ fn ancestors(s:&State,id:u64)->BTreeSet<u64>{let mut seen=BTreeSet::new();let mu
 #[derive(Clone,Copy,Debug)]pub enum Resolution{Reject,Ours,Theirs}
 impl Database{
  pub fn open(path:impl AsRef<Path>)->io::Result<Self>{
- let mut file=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+ let path=path.as_ref();let mut file=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
  file.try_lock().map_err(|e|io::Error::other(format!("database already locked or unavailable: {e}")))?;
  if file.metadata()?.len()==0{file.write_all(b"CHRONOS2")?;file.sync_all()?;}
  file.seek(SeekFrom::Start(0))?;
  let mut magic=[0;8];file.read_exact(&mut magic)?;if &magic!=b"CHRONOS2"{return Err(bad())}
- let end=file.metadata()?.len();let mut s=State{file,versions:vec![Snapshot{id:0,root:None}],parents:vec![vec![]],branches:BTreeMap::from([("main".into(),0)]),poisoned:false};
+ let end=file.metadata()?.len();let mut s=State{disk:None,roots:vec![0],file,versions:vec![Snapshot{id:0,root:None}],parents:vec![vec![]],branches:BTreeMap::from([("main".into(),0)]),poisoned:false};
  loop{let start=s.file.stream_position()?;if start==end{break}if end-start<8{s.file.set_len(start)?;s.file.sync_all()?;break}let mut head=[0;8];s.file.read_exact(&mut head)?;let n=u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;if n>LIMIT{return Err(bad())}if end-start-8<n as u64{s.file.set_len(start)?;s.file.sync_all()?;break}let mut b=vec![0;n];s.file.read_exact(&mut b)?;if crc(&b)!=u32::from_le_bytes(head[4..].try_into().unwrap()){return Err(bad())}apply(&mut s,&b)?;}
  s.file.seek(SeekFrom::End(0))?;Ok(Self{state:Mutex::new(s),identity:Arc::new(())})
  }
+ pub fn open_indexed(path:impl AsRef<Path>,index_path:impl AsRef<Path>)->io::Result<Self>{let db=Self::open(path)?;{let mut s=db.state.lock().unwrap();let mut disk=disk_index::DiskIndex::open(index_path)?;let mut roots=vec![0];for i in 1..s.versions.len(){let p=s.parents[i][0] as usize;let a=&s.versions[p];let b=&s.versions[i];let mut all=BTreeSet::new();keys(&b.root,&mut all);let changes:Vec<_>=all.into_iter().filter_map(|k|{let v=b.get(k)?;if a.get(k).as_ref()==Some(&v){None}else{Some((k,v))}}).collect();let root=disk.put_batch(roots[p],changes.iter().map(|(k,v)|(*k,v.as_ref())))?;roots.push(root);}s.roots=roots;s.disk=Some(disk);}Ok(db)}
+ pub fn disk_get(&self,id:u64,key:u64)->io::Result<Option<Vec<u8>>>{let mut s=self.state.lock().unwrap();let root=*s.roots.get(usize::try_from(id).map_err(|_|bad())?).ok_or_else(bad)?;s.disk.as_mut().ok_or_else(||io::Error::other("index not enabled"))?.get(root,key)}
  pub fn snapshot(&self,id:u64)->Option<Snapshot>{self.state.lock().unwrap().versions.get(usize::try_from(id).ok()?).cloned()}
  pub fn latest_id(&self)->u64{self.state.lock().unwrap().versions.len() as u64-1}
  pub fn branch_snapshot(&self,branch:&str)->Option<Snapshot>{let s=self.state.lock().unwrap();Some(s.versions[*s.branches.get(branch)? as usize].clone())}
