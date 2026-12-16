@@ -16,8 +16,8 @@ pub fn assertions(s:&Snapshot,key:u64)->io::Result<Vec<Assertion>>{match s.get(k
 pub fn valid_at(s:&Snapshot,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{if let Some(b)=s.get(key){let mut result=None;scan(&b,|from,until,value|{if from<=time&&time<until{result=value;}})?;Ok(result.map(|v|v.to_vec()))}else{Ok(None)}}
 pub fn history(db:&Database,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{
  if from>until||until>db.latest_id(){return Err(invalid())}
- let mut previous=if from==0{Vec::new()}else{assertions(&db.snapshot(from-1).ok_or_else(invalid)?,key)?};let mut out=Vec::new();
- for id in from..=until{let a=assertions(&db.snapshot(id).ok_or_else(invalid)?,key)?;if a!=previous{out.push((id,a.clone()));previous=a;}}Ok(out)
+ let mut previous=if from==0{None}else{db.snapshot(from-1).ok_or_else(invalid)?.get(key)};if let Some(b)=&previous{scan(b,|_,_,_|{})?;}let mut out=Vec::new();
+ for id in from..=until{let raw=db.snapshot(id).ok_or_else(invalid)?.get(key);if raw==previous{continue}let a=match &raw{Some(b)=>decode(b)?,None=>Vec::new()};if !(a.is_empty()&&previous.as_ref().map_or(true,|b|b.is_empty())){out.push((id,a));}previous=raw;}Ok(out)
 }
 
 pub fn branch_history(db:&Database,branch:&str,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{if from>until||until>db.latest_id(){return Err(invalid())}let mut previous=Vec::new();let mut previous_raw=None;let mut out=Vec::new();for id in db.lineage(branch)?{if id>until{break}let snap=db.snapshot(id).ok_or_else(invalid)?;let raw=snap.get(key);if raw==previous_raw{continue}let a=match &raw{Some(v)=>decode(v)?,None=>Vec::new()};if a!=previous&&id>=from{out.push((id,a.clone()));}previous=a;previous_raw=raw;}Ok(out)}
