@@ -28,3 +28,13 @@ pub struct Relational<'a>{db:&'a Database}
 impl<'a> Relational<'a>{pub fn new(db:&'a Database)->Self{Self{db}}pub fn transaction(&self,branch:&str,f:impl FnOnce(&mut Transaction)->io::Result<()>)->io::Result<u64>{let mut tx=self.db.begin_branch(branch)?;f(&mut tx)?;self.db.commit(tx)}}
 
 pub fn select_at(db:&Database,s:&Snapshot,name:&str,id:i64)->io::Result<Option<Vec<Value>>>{let t=table(s.get(CATALOG),name)?;db.read_at(s.id,key(&t,id)?)?.map(|v|decode(&t,&v)).transpose()}
+
+ // Merge append-only schemas by name, preserving existing IDs. Conflicting
+ // definitions and independently allocated IDs are rejected, never aliased.
+ pub(crate) fn reconcile_catalog(base:&Snapshot,ours:&Snapshot,theirs:&Snapshot)->io::Result<Option<Vec<u8>>>{
+ let b=tables(base)?;let mut a=tables(ours)?;let z=tables(theirs)?;
+ for t in &b{if !a.contains(t)||!z.contains(t){return Err(bad())}}
+ for t in z{if let Some(existing)=a.iter().find(|x|x.name==t.name||x.id==t.id){if existing!=&t{return Err(io::Error::other("schema name or identifier conflict"))}}else{a.push(t)}}
+ a.sort_by_key(|t|t.id);if a==tables(ours)?{return Ok(None)}
+ let mut out=Vec::new();for t in a{out.extend(t.id.to_le_bytes());write_string(&mut out,&t.name)?;out.extend(u32::try_from(t.columns.len()).map_err(|_|bad())?.to_le_bytes());for(n,ty)in t.columns{write_string(&mut out,&n)?;out.push(if ty==Type::Int{0}else{1});}}Ok(Some(out))
+ }
