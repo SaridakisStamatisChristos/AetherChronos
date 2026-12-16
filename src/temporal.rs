@@ -19,3 +19,12 @@ pub fn history(db:&Database,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec
 }
 
 pub fn branch_history(db:&Database,branch:&str,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{if from>until||until>db.latest_id(){return Err(invalid())}let mut previous=Vec::new();let mut previous_raw=None;let mut out=Vec::new();for id in db.lineage(branch)?{if id>until{break}let snap=db.snapshot(id).ok_or_else(invalid)?;let raw=snap.get(key);if raw==previous_raw{continue}let a=match &raw{Some(v)=>decode(v)?,None=>Vec::new()};if a!=previous&&id>=from{out.push((id,a.clone()));}previous=a;previous_raw=raw;}Ok(out)}
+
+ /// Return disjoint effective intervals, applying later assertions first.
+ /// The result preserves tombstones and excludes unasserted gaps.
+ pub fn effective_intervals(s:&Snapshot,key:u64,from:i64,until:i64)->io::Result<Vec<Assertion>>{
+ if from>=until{return Err(invalid())}let a=assertions(s,key)?;let mut events=std::collections::BTreeMap::<i64,Vec<(bool,usize)>>::new();
+ for(i,x)in a.iter().enumerate(){let l=x.from.max(from);let r=x.until.min(until);if l<r{events.entry(l).or_default().push((true,i));events.entry(r).or_default().push((false,i));}}
+ let mut active=std::collections::BTreeSet::new();let mut previous=from;let mut out:Vec<Assertion>=Vec::new();
+ for(t,changes)in events{if previous<t{if let Some(&i)=active.last(){let x:&Assertion=&a[i];if let Some(last)=out.last_mut(){if last.until==previous&&last.value==x.value{last.until=t;}else{out.push(Assertion{from:previous,until:t,value:x.value.clone()});}}else{out.push(Assertion{from:previous,until:t,value:x.value.clone()});}}}for(add,i)in changes{if add{active.insert(i);}else{active.remove(&i);}}previous=t;}Ok(out)
+ }
