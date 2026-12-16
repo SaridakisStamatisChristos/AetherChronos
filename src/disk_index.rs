@@ -3,6 +3,16 @@ use std::io;
 fn bad()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"invalid disk index")}
 fn num(b:&[u8],i:usize)->u64{u64::from_le_bytes(b[i..i+8].try_into().unwrap())}
 const FANOUT:usize=160;
+use std::sync::Arc;
+#[derive(Default,Clone,Copy,Debug)]
+pub struct CacheStats{pub hits:u64,pub misses:u64,pub evictions:u64}
+struct ClockCache{slots:Vec<Option<(u64,Arc<Node>,bool)>>,map:std::collections::BTreeMap<u64,usize>,hand:usize,stats:CacheStats}
+impl ClockCache{
+ fn new(cap:usize)->Self{Self{slots:vec![None;cap],map:Default::default(),hand:0,stats:Default::default()}}
+ fn get(&mut self,id:u64)->Option<Arc<Node>>{if let Some(&i)=self.map.get(&id){if let Some((_,n,used))=&mut self.slots[i]{*used=true;self.stats.hits+=1;return Some(n.clone())}}self.stats.misses+=1;None}
+ fn insert(&mut self,id:u64,n:Arc<Node>){if self.map.contains_key(&id){return}loop{let i=self.hand;self.hand=(i+1)%self.slots.len();match &mut self.slots[i]{Some((_,_,used)) if *used=>{*used=false;continue},_=>{}}if let Some((old,_,_))=self.slots[i].take(){self.map.remove(&old);self.stats.evictions+=1;}self.slots[i]=Some((id,n,true));self.map.insert(id,i);break}}
+}
+
 const STAGED:u64=1<<63;
 const INLINE:u64=1<<62;
 const SLOT:u64=1<<61;
@@ -15,17 +25,18 @@ impl Node {
  fn entries(&self)->&[(u128,u64)]{match self{Self::Leaf(v)|Self::Internal(v)=>v}}
  fn max(&self)->io::Result<u128>{self.entries().last().map(|x|x.0).ok_or_else(bad)}
 }
-pub struct DiskIndex{staged:Vec<Node>,staging:bool,small:Vec<Vec<u8>>,small_ids:Vec<u64>,cache:std::collections::BTreeMap<u64,Node>,pages:Pages,checkpoints:std::collections::BTreeMap<(u64,u64),Vec<u64>>}
+pub struct DiskIndex{staged:Vec<Node>,staging:bool,small:Vec<Vec<u8>>,small_ids:Vec<u64>,cache:ClockCache,pages:Pages,checkpoints:std::collections::BTreeMap<(u64,u64),Vec<u64>>}
 impl DiskIndex{
-pub fn open(path:impl AsRef<std::path::Path>)->io::Result<Self>{let mut pages=Pages::open(path)?;let mut checkpoints=std::collections::BTreeMap::<(u64,u64),Vec<u64>>::new();for id in 1..=pages.count(){if let Ok((5,b))=pages.read(id){if b.len()==24{let root=num(&b,16);if root<id{checkpoints.entry((num(&b,0),num(&b,8))).or_default().push(root);}}}}Ok(Self{staged:Vec::new(),staging:false,small:Vec::new(),small_ids:Vec::new(),cache:std::collections::BTreeMap::new(),pages,checkpoints})}
+pub fn open(path:impl AsRef<std::path::Path>)->io::Result<Self>{let mut pages=Pages::open(path)?;let mut checkpoints=std::collections::BTreeMap::<(u64,u64),Vec<u64>>::new();for id in 1..=pages.count(){if let Ok((5,b))=pages.read(id){if b.len()==24{let root=num(&b,16);if root<id{checkpoints.entry((num(&b,0),num(&b,8))).or_default().push(root);}}}}Ok(Self{staged:Vec::new(),staging:false,small:Vec::new(),small_ids:Vec::new(),cache:ClockCache::new(4096),pages,checkpoints})}
+pub fn cache_stats(&self)->CacheStats{self.cache.stats}
 fn node(&mut self,id:u64)->io::Result<Node>{
  if id&STAGED!=0{return self.staged.get((id&!STAGED) as usize).cloned().ok_or_else(bad)}
- if let Some(n)=self.cache.get(&id){return Ok(n.clone())}
+ if let Some(n)=self.cache.get(id){return Ok((*n).clone())}
  let(t,b)=self.pages.read(id)?;
  if !matches!(t,7|8)||b.is_empty()||b.len()%24!=0||b.len()/24>FANOUT{return Err(bad())}
  let mut v=Vec::new();for c in b.chunks_exact(24){let k=u128::from_le_bytes(c[..16].try_into().unwrap());let p=num(c,16);if k>>64>2||p==0||(if t==7&&p&INLINE!=0{inline_bytes(p).is_err()}else if t==7&&p&SLOT!=0{let page=(p&!SLOT)>>8;page==0||page>=id}else{p>=id})||v.last().is_some_and(|x:&(u128,u64)|x.0>=k){return Err(bad())}v.push((k,p));}
  let n=if t==7{Node::Leaf(v)}else{Node::Internal(v)};
- if self.cache.len()>=4096{self.cache.clear()}self.cache.insert(id,n.clone());Ok(n)
+ self.cache.insert(id,Arc::new(n.clone()));Ok(n)
 }
 fn save(&mut self,n:Node)->io::Result<u64>{
  if n.entries().is_empty()||n.entries().len()>FANOUT{return Err(bad())}
@@ -110,3 +121,5 @@ mod packed_tree_tests {
 }
 
 #[cfg(test)]mod slotted_tests{use super::*;#[test]fn packed_small_values(){let p=std::env::temp_dir().join(format!("chronos-slots-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let mut d=DiskIndex::open(&p).unwrap();let values:Vec<_>=(0..500u64).map(|k|(k,vec![k as u8;(k%129) as usize])).collect();let root=d.put_batch(0,values.iter().map(|(k,v)|(*k,v.as_slice()))).unwrap();assert!(d.pages.count()<50);let branch=d.put(root,10,&vec![1;9000]).unwrap();drop(d);let mut d=DiskIndex::open(&p).unwrap();for(k,v)in values{assert_eq!(d.get(root,k).unwrap(),Some(v));}assert_eq!(d.get(branch,10).unwrap(),Some(vec![1;9000]));drop(d);std::fs::remove_file(p).unwrap();}}
+
+#[cfg(test)]mod clock_tests{use super::*;#[test]fn clock_is_bounded_and_counts_hits(){let mut c=ClockCache::new(2);let n=Arc::new(Node::Leaf(vec![(1,1)]));c.insert(1,n.clone());c.insert(2,n.clone());assert!(c.get(1).is_some());c.insert(3,n);assert_eq!(c.map.len(),2);assert_eq!(c.stats.evictions,1);assert_eq!(c.stats.hits,1);assert!(c.get(99).is_none());assert_eq!(c.stats.misses,1);}}
