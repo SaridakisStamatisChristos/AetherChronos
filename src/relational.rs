@@ -38,3 +38,5 @@ pub fn select_at(db:&Database,s:&Snapshot,name:&str,id:i64)->io::Result<Option<V
  a.sort_by_key(|t|t.id);if a==tables(ours)?{return Ok(None)}
  let mut out=Vec::new();for t in a{out.extend(t.id.to_le_bytes());write_string(&mut out,&t.name)?;out.extend(u32::try_from(t.columns.len()).map_err(|_|bad())?.to_le_bytes());for(n,ty)in t.columns{write_string(&mut out,&n)?;out.push(if ty==Type::Int{0}else{1});}}Ok(Some(out))
  }
+
+pub fn scan(s:&Snapshot,name:&str)->io::Result<Vec<Vec<Value>>>{let t=table(s.get(CATALOG),name)?;let lo=u64::from(t.id)<<32;s.range(lo,lo|u64::from(u32::MAX)).into_iter().map(|(_,v)|decode(&t,&v)).collect()}
