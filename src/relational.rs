@@ -29,24 +29,22 @@ impl<'a> Relational<'a>{pub fn new(db:&'a Database)->Self{Self{db}}pub fn transa
 
 pub fn select_at(db:&Database,s:&Snapshot,name:&str,id:i64)->io::Result<Option<Vec<Value>>>{let t=table(s.get_ns(crate::REL|CATALOG as u128),name)?;db.read_ns(s.id,crate::REL|key(&t,id)? as u128)?.map(|v|decode(&t,&v)).transpose()}
 
- // Merge append-only schemas by name, preserving existing IDs. Conflicting
- // definitions and independently allocated IDs are rejected, never aliased.
- pub(crate) fn reconcile_catalog(base:&Snapshot,ours:&Snapshot,theirs:&Snapshot)->io::Result<Option<Vec<u8>>>{
- let b=tables(base)?;let mut a=tables(ours)?;let z=tables(theirs)?;
- for t in &b{if !a.contains(t)||!z.contains(t){return Err(bad())}}
- for t in z{if let Some(existing)=a.iter().find(|x|x.name==t.name||x.id==t.id){if existing!=&t{return Err(io::Error::other("schema name or identifier conflict"))}}else{a.push(t)}}
- a.sort_by_key(|t|t.id);if a==tables(ours)?{return Ok(None)}
- let mut out=Vec::new();for t in a{out.extend(t.id.to_le_bytes());write_string(&mut out,&t.name)?;out.extend(u32::try_from(t.columns.len()).map_err(|_|bad())?.to_le_bytes());for(n,ty)in t.columns{write_string(&mut out,&n)?;out.push(if ty==Type::Int{0}else{1});}}Ok(Some(out))
- }
-
 pub fn scan(s:&Snapshot,name:&str)->io::Result<Vec<Vec<Value>>>{let t=table(s.get_ns(crate::REL|CATALOG as u128),name)?;let lo=u64::from(t.id)<<32;s.range_ns(crate::REL,lo,lo|u64::from(u32::MAX)).into_iter().map(|(_,v)|decode(&t,&v)).collect()}
 
-pub(crate) fn merge_schema_rows(base:&Snapshot,ours:&Snapshot,theirs:&Snapshot)->io::Result<(Vec<u8>,Vec<(u64,Vec<u8>)>,std::collections::BTreeSet<u64>)>{
- let original=tables(base)?;let mut target=tables(ours)?;let source=tables(theirs)?;let mut rows=Vec::new();let mut skip=std::collections::BTreeSet::new();
- for t in &original{if !target.contains(t)||!source.contains(t){return Err(bad())}}
- for t in source.iter().filter(|t|!original.contains(t)){
- let id=if let Some(existing)=target.iter().find(|x|x.name==t.name){if existing.columns!=t.columns{return Err(io::Error::other("incompatible schema definitions"))}existing.id}else{let id=target.iter().map(|x|x.id).max().unwrap_or(0).checked_add(1).filter(|x|*x<u32::MAX).ok_or_else(bad)?;let mut new=t.clone();new.id=id;target.push(new);id};
- let lo=u64::from(t.id)<<32;for(k,v)in theirs.range_ns(crate::REL,lo,lo|u64::from(u32::MAX)){let dest=(u64::from(id)<<32)|(k&u64::from(u32::MAX));decode(t,&v)?;if let Some(old)=ours.get_ns(crate::REL|dest as u128){if old!=v{return Err(io::Error::other("conflicting independently created table row"))}}else{rows.push((dest,v.to_vec()));}skip.insert(k);}
+
+ // Logical table identity is its name and schema, not its branch-local ID.
+ pub(crate) fn merge_schema_rows(base:&Snapshot,ours:&Snapshot,theirs:&Snapshot,resolution:crate::Resolution)->io::Result<(Vec<u8>,Vec<(u64,Vec<u8>)>)>{
+ use std::collections::{BTreeMap,BTreeSet};
+ let original=tables(base)?;let mut target=tables(ours)?;let source=tables(theirs)?;
+ for t in &original{for side in [&target,&source]{if !side.iter().any(|x|x.name==t.name&&x.columns==t.columns){return Err(bad())}}}
+ let mut rows=Vec::new();
+ fn records(s:&Snapshot,t:Option<&Table>)->io::Result<BTreeMap<u32,Vec<u8>>>{let mut out=BTreeMap::new();if let Some(t)=t{let lo=u64::from(t.id)<<32;for(k,v)in s.range_ns(crate::REL,lo,lo|u64::from(u32::MAX)){let row=decode(t,&v)?;if row.first()!=Some(&Value::Int((k as u32) as i64)){return Err(bad())}out.insert(k as u32,v.to_vec());}}Ok(out)}
+ for t in &source{
+ let existing=target.iter().find(|x|x.name==t.name).cloned();
+ let id=if let Some(x)=&existing{if x.columns!=t.columns{return Err(io::Error::other("incompatible schema definitions"))}x.id}else{let id=target.iter().map(|x|x.id).max().unwrap_or(0).checked_add(1).filter(|x|*x<u32::MAX).ok_or_else(bad)?;let mut new=t.clone();new.id=id;target.push(new);id};
+ let a=records(base,original.iter().find(|x|x.name==t.name))?;let b=records(ours,existing.as_ref())?;let c=records(theirs,Some(t))?;
+ let keys:BTreeSet<_>=a.keys().chain(b.keys()).chain(c.keys()).copied().collect();
+ for pk in keys{let(x,y,z)=(a.get(&pk),b.get(&pk),c.get(&pk));if y==z||z==x{continue}if y!=x{match resolution{crate::Resolution::Reject=>return Err(io::Error::other(format!("merge conflict in {} at {}",t.name,pk))),crate::Resolution::Ours=>continue,crate::Resolution::Theirs=>{}}}let v=z.ok_or_else(bad)?;rows.push(((u64::from(id)<<32)|u64::from(pk),v.clone()));}
  }
- let mut out=Vec::new();target.sort_by_key(|t|t.id);for t in target{out.extend(t.id.to_le_bytes());write_string(&mut out,&t.name)?;out.extend(u32::try_from(t.columns.len()).map_err(|_|bad())?.to_le_bytes());for(n,ty)in t.columns{write_string(&mut out,&n)?;out.push(if ty==Type::Int{0}else{1});}}Ok((out,rows,skip))
-}
+ let mut out=Vec::new();target.sort_by_key(|t|t.id);for t in target{out.extend(t.id.to_le_bytes());write_string(&mut out,&t.name)?;out.extend(u32::try_from(t.columns.len()).map_err(|_|bad())?.to_le_bytes());for(n,ty)in t.columns{write_string(&mut out,&n)?;out.push(if ty==Type::Int{0}else{1});}}Ok((out,rows))
+ }
