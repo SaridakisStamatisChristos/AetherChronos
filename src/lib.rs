@@ -48,6 +48,7 @@ impl Database{
  pub fn open(path:impl AsRef<Path>)->io::Result<Self>{
  let mut file=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
  if file.metadata()?.len()==0{file.write_all(b"CHRONOS2")?;file.sync_all()?;}
+ file.seek(SeekFrom::Start(0))?;
  let mut magic=[0;8];file.read_exact(&mut magic)?;if &magic!=b"CHRONOS2"{return Err(bad())}
  let end=file.metadata()?.len();let mut s=State{file,versions:vec![Snapshot{id:0,root:None}],parents:vec![vec![]],branches:BTreeMap::from([("main".into(),0)]),poisoned:false};
  loop{let start=s.file.stream_position()?;if start==end{break}if end-start<8{s.file.set_len(start)?;s.file.sync_all()?;break}let mut head=[0;8];s.file.read_exact(&mut head)?;let n=u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;if n>LIMIT{return Err(bad())}if end-start-8<n as u64{s.file.set_len(start)?;s.file.sync_all()?;break}let mut b=vec![0;n];s.file.read_exact(&mut b)?;if crc(&b)!=u32::from_le_bytes(head[4..].try_into().unwrap()){return Err(bad())}apply(&mut s,&b)?;}
