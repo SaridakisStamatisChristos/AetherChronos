@@ -40,3 +40,13 @@ pub fn select_at(db:&Database,s:&Snapshot,name:&str,id:i64)->io::Result<Option<V
  }
 
 pub fn scan(s:&Snapshot,name:&str)->io::Result<Vec<Vec<Value>>>{let t=table(s.get(CATALOG),name)?;let lo=u64::from(t.id)<<32;s.range(lo,lo|u64::from(u32::MAX)).into_iter().map(|(_,v)|decode(&t,&v)).collect()}
+
+pub(crate) fn merge_schema_rows(base:&Snapshot,ours:&Snapshot,theirs:&Snapshot)->io::Result<(Vec<u8>,Vec<(u64,Vec<u8>)>,std::collections::BTreeSet<u64>)>{
+ let original=tables(base)?;let mut target=tables(ours)?;let source=tables(theirs)?;let mut rows=Vec::new();let mut skip=std::collections::BTreeSet::new();
+ for t in &original{if !target.contains(t)||!source.contains(t){return Err(bad())}}
+ for t in source.iter().filter(|t|!original.contains(t)){
+ let id=if let Some(existing)=target.iter().find(|x|x.name==t.name){if existing.columns!=t.columns{return Err(io::Error::other("incompatible schema definitions"))}existing.id}else{let id=target.iter().map(|x|x.id).max().unwrap_or(0).checked_add(1).filter(|x|*x<u32::MAX).ok_or_else(bad)?;let mut new=t.clone();new.id=id;target.push(new);id};
+ let lo=u64::from(t.id)<<32;for(k,v)in theirs.range(lo,lo|u64::from(u32::MAX)){let dest=(u64::from(id)<<32)|(k&u64::from(u32::MAX));decode(t,&v)?;if let Some(old)=ours.get(dest){if old!=v{return Err(io::Error::other("conflicting independently created table row"))}}else{rows.push((dest,v.to_vec()));}skip.insert(k);}
+ }
+ let mut out=Vec::new();target.sort_by_key(|t|t.id);for t in target{out.extend(t.id.to_le_bytes());write_string(&mut out,&t.name)?;out.extend(u32::try_from(t.columns.len()).map_err(|_|bad())?.to_le_bytes());for(n,ty)in t.columns{write_string(&mut out,&n)?;out.push(if ty==Type::Int{0}else{1});}}Ok((out,rows,skip))
+}
