@@ -25,7 +25,7 @@ fn bad()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"invalid Chronos j
 const LIMIT:usize=64*1024*1024;
 #[derive(Clone,Debug)]
 pub struct Snapshot{pub id:u64,root:Link}
-impl Snapshot{pub fn get(&self,key:u64)->Option<Arc<[u8]>>{get(&self.root,key)}}
+impl Snapshot{pub fn range(&self,lo:u64,hi:u64)->Vec<(u64,Arc<[u8]>)>{fn visit(t:&Link,lo:u64,hi:u64,out:&mut Vec<(u64,Arc<[u8]>)>){if let Some(n)=t{if n.key>lo{visit(&n.left,lo,hi,out)}if n.key>=lo&&n.key<=hi{out.push((n.key,n.value.clone()))}if n.key<hi{visit(&n.right,lo,hi,out)}}}let mut out=Vec::new();if lo<=hi{visit(&self.root,lo,hi,&mut out)}out}pub fn get(&self,key:u64)->Option<Arc<[u8]>>{get(&self.root,key)}}
 use std::collections::{BTreeMap,BTreeSet};
 struct State{index_path:Option<std::path::PathBuf>,disk:Option<disk_index::DiskIndex>,roots:Vec<u64>,deltas:Vec<Vec<(u64,Arc<[u8]>)>>,file:File,versions:Vec<Snapshot>,parents:Vec<Vec<u64>>,branches:BTreeMap<String,u64>,poisoned:bool}
 pub struct Database{state:Mutex<State>,identity:Arc<()>}
