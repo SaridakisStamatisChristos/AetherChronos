@@ -13,9 +13,9 @@ pub fn assert_valid(tx:&mut Transaction,key:u64,a:Assertion)->io::Result<()>{
 pub fn assertions(s:&Snapshot,key:u64)->io::Result<Vec<Assertion>>{match s.get(key){Some(b)=>decode(&b),None=>Ok(Vec::new())}}
 pub fn valid_at(s:&Snapshot,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{Ok(assertions(s,key)?.into_iter().rev().find(|a|a.from<=time&&time<a.until).and_then(|a|a.value))}
 pub fn history(db:&Database,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{
- if from>until||until>db.current().id{return Err(invalid())}
+ if from>until||until>db.latest_id(){return Err(invalid())}
  let mut previous=if from==0{Vec::new()}else{assertions(&db.snapshot(from-1).ok_or_else(invalid)?,key)?};let mut out=Vec::new();
  for id in from..=until{let a=assertions(&db.snapshot(id).ok_or_else(invalid)?,key)?;if a!=previous{out.push((id,a.clone()));previous=a;}}Ok(out)
 }
 
-pub fn branch_history(db:&Database,branch:&str,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{if from>until||until>db.latest_id(){return Err(invalid())}let mut previous=Vec::new();let mut out=Vec::new();for id in db.lineage(branch)?{if id>until{break}let a=assertions(&db.snapshot(id).ok_or_else(invalid)?,key)?;if a!=previous&&id>=from{out.push((id,a.clone()));}previous=a;}Ok(out)}
+pub fn branch_history(db:&Database,branch:&str,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{if from>until||until>db.latest_id(){return Err(invalid())}let mut previous=Vec::new();let mut previous_raw=None;let mut out=Vec::new();for id in db.lineage(branch)?{if id>until{break}let snap=db.snapshot(id).ok_or_else(invalid)?;let raw=snap.get(key);if raw==previous_raw{continue}let a=match &raw{Some(v)=>decode(v)?,None=>Vec::new()};if a!=previous&&id>=from{out.push((id,a.clone()));}previous=a;previous_raw=raw;}Ok(out)}
