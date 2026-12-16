@@ -1,3 +1,4 @@
+pub mod sql;
 pub mod relational;
 pub mod query;
 pub mod temporal;
