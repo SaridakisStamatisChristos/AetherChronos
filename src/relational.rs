@@ -48,3 +48,6 @@ pub fn scan(s:&Snapshot,name:&str)->io::Result<Vec<Vec<Value>>>{let t=table(s.ge
  }
  let mut out=Vec::new();target.sort_by_key(|t|t.id);for t in target{out.extend(t.id.to_le_bytes());write_string(&mut out,&t.name)?;out.extend(u32::try_from(t.columns.len()).map_err(|_|bad())?.to_le_bytes());for(n,ty)in t.columns{write_string(&mut out,&n)?;out.push(if ty==Type::Int{0}else{1});}}Ok((out,rows))
  }
+
+pub(crate) fn transaction_tables(tx:&Transaction)->io::Result<Vec<Table>>{catalog(tx.get_ns(crate::REL|CATALOG as u128).as_deref().unwrap_or(&[]))}
+pub(crate) fn transaction_select(tx:&Transaction,name:&str,id:i64)->io::Result<Option<Vec<Value>>>{let t=table(tx.get_ns(crate::REL|CATALOG as u128),name)?;tx.get_ns(crate::REL|key(&t,id)? as u128).map(|v|decode(&t,&v)).transpose()}
