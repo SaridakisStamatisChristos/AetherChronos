@@ -20,7 +20,7 @@ pub fn history(db:&Database,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec
  for id in from..=until{let raw=db.snapshot(id).ok_or_else(invalid)?.get(key);if raw==previous{continue}let a=match &raw{Some(b)=>decode(b)?,None=>Vec::new()};if !(a.is_empty()&&previous.as_ref().map_or(true,|b|b.is_empty())){out.push((id,a));}previous=raw;}Ok(out)
 }
 
-pub fn branch_history(db:&Database,branch:&str,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{if from>until||until>db.latest_id(){return Err(invalid())}let mut previous=Vec::new();let mut previous_raw=None;let mut out=Vec::new();for id in db.lineage(branch)?{if id>until{break}let snap=db.snapshot(id).ok_or_else(invalid)?;let raw=snap.get(key);if raw==previous_raw{continue}let a=match &raw{Some(v)=>decode(v)?,None=>Vec::new()};if a!=previous&&id>=from{out.push((id,a.clone()));}previous=a;previous_raw=raw;}Ok(out)}
+pub fn branch_history(db:&Database,branch:&str,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{if from>until||until>db.latest_id(){return Err(invalid())}let mut previous_raw=None;let mut out=Vec::new();for id in db.lineage(branch)?{if id>until{break}let snap=db.snapshot(id).ok_or_else(invalid)?;let raw=snap.get(key);if raw==previous_raw{continue}let a=match &raw{Some(v)=>decode(v)?,None=>Vec::new()};if id>=from&&!(a.is_empty()&&previous_raw.as_ref().map_or(true,|b|b.is_empty())){out.push((id,a));}previous_raw=raw;}Ok(out)}
 
  /// Return disjoint effective intervals, applying later assertions first.
  /// The result preserves tombstones and excludes unasserted gaps.
