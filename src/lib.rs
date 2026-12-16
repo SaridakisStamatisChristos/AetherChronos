@@ -27,7 +27,7 @@ const LIMIT:usize=64*1024*1024;
 pub struct Snapshot{pub id:u64,root:Link}
 impl Snapshot{pub fn get(&self,key:u64)->Option<Arc<[u8]>>{get(&self.root,key)}}
 use std::collections::{BTreeMap,BTreeSet};
-struct State{disk:Option<disk_index::DiskIndex>,roots:Vec<u64>,deltas:Vec<Vec<(u64,Arc<[u8]>)>>,file:File,versions:Vec<Snapshot>,parents:Vec<Vec<u64>>,branches:BTreeMap<String,u64>,poisoned:bool}
+struct State{index_path:Option<std::path::PathBuf>,disk:Option<disk_index::DiskIndex>,roots:Vec<u64>,deltas:Vec<Vec<(u64,Arc<[u8]>)>>,file:File,versions:Vec<Snapshot>,parents:Vec<Vec<u64>>,branches:BTreeMap<String,u64>,poisoned:bool}
 pub struct Database{state:Mutex<State>,identity:Arc<()>}
 pub struct Transaction{base:Snapshot,branch:String,identity:Arc<()>,writes:BTreeMap<u64,Arc<[u8]>>}
 impl Transaction{pub fn get(&self,k:u64)->Option<Arc<[u8]>>{self.writes.get(&k).cloned().or_else(||self.base.get(k))}pub fn put(&mut self,k:u64,v:Vec<u8>){self.writes.insert(k,v.into());}}
@@ -36,7 +36,7 @@ fn u64read(b:&mut &[u8])->io::Result<u64>{Ok(u64::from_le_bytes(take(b,8)?.try_i
 fn name(b:&mut &[u8])->io::Result<String>{let n=take(b,1)?[0] as usize;let s=std::str::from_utf8(take(b,n)?).map_err(|_|bad())?;if s.is_empty(){return Err(bad())}Ok(s.to_owned())}
 fn header(tag:u8,branch:&str)->io::Result<Vec<u8>>{if branch.is_empty()||branch.len()>255{return Err(bad())}let mut b=vec![tag,branch.len() as u8];b.extend(branch.as_bytes());Ok(b)}
 fn apply(s:&mut State,mut b:&[u8])->io::Result<()>{
- let tag=take(&mut b,1)?[0];let branch=name(&mut b)?;let parent=u64read(&mut b)?;
+ let tag=take(&mut b,1)?[0];if tag==3{let p=std::str::from_utf8(b).map_err(|_|bad())?;if p.is_empty(){return Err(bad())}s.index_path=Some(p.into());return Ok(())}let branch=name(&mut b)?;let parent=u64read(&mut b)?;
  let base=s.versions.get(usize::try_from(parent).map_err(|_|bad())?).ok_or_else(bad)?.clone();
  if tag==1{if !b.is_empty()||s.branches.contains_key(&branch){return Err(bad())}s.branches.insert(branch,parent);return Ok(())}
  if tag!=0&&tag!=2{return Err(bad())}if s.branches.get(&branch)!=Some(&parent){return Err(bad())}
@@ -56,10 +56,11 @@ impl Database{
  if file.metadata()?.len()==0{file.write_all(b"CHRONOS2")?;file.sync_all()?;}
  file.seek(SeekFrom::Start(0))?;
  let mut magic=[0;8];file.read_exact(&mut magic)?;if &magic!=b"CHRONOS2"{return Err(bad())}
- let end=file.metadata()?.len();let mut s=State{disk:None,roots:vec![0],deltas:vec![vec![]],file,versions:vec![Snapshot{id:0,root:None}],parents:vec![vec![]],branches:BTreeMap::from([("main".into(),0)]),poisoned:false};
+ let end=file.metadata()?.len();let mut s=State{index_path:None,disk:None,roots:vec![0],deltas:vec![vec![]],file,versions:vec![Snapshot{id:0,root:None}],parents:vec![vec![]],branches:BTreeMap::from([("main".into(),0)]),poisoned:false};
  loop{let start=s.file.stream_position()?;if start==end{break}if end-start<8{s.file.set_len(start)?;s.file.sync_all()?;break}let mut head=[0;8];s.file.read_exact(&mut head)?;let n=u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;if n>LIMIT{return Err(bad())}if end-start-8<n as u64{s.file.set_len(start)?;s.file.sync_all()?;break}let mut b=vec![0;n];s.file.read_exact(&mut b)?;if crc(&b)!=u32::from_le_bytes(head[4..].try_into().unwrap()){return Err(bad())}apply(&mut s,&b)?;}
  s.file.seek(SeekFrom::End(0))?;Ok(Self{state:Mutex::new(s),identity:Arc::new(())})
  }
+ pub fn open_managed(path:impl AsRef<Path>)->io::Result<Self>{let db=Self::open(path)?;let selected=db.state.lock().unwrap().index_path.clone();if let Some(p)=selected{db.switch_index(p)?;}Ok(db)}
  pub fn open_indexed(path:impl AsRef<Path>,index_path:impl AsRef<Path>)->io::Result<Self>{let db=Self::open(path)?;{let mut s=db.state.lock().unwrap();let mut disk=disk_index::DiskIndex::open(index_path)?;let mut roots=vec![0];for i in 1..s.versions.len(){let p=s.parents[i][0] as usize;let root=disk.checkpoint(i as u64,roots[p],s.deltas[i].iter().map(|(k,v)|(*k,v.as_ref())))?;roots.push(root);}s.roots=roots;s.disk=Some(disk);}Ok(db)}
  pub fn disk_get(&self,id:u64,key:u64)->io::Result<Option<Vec<u8>>>{let mut s=self.state.lock().unwrap();let root=*s.roots.get(usize::try_from(id).map_err(|_|bad())?).ok_or_else(bad)?;s.disk.as_mut().ok_or_else(||io::Error::other("index not enabled"))?.get(root,key)}
  pub fn index_enabled(&self)->bool{self.state.lock().unwrap().disk.is_some()}
@@ -70,6 +71,7 @@ impl Database{
  pub fn backup_journal(&self,mut out:impl Write)->io::Result<()>{let mut s=self.state.lock().unwrap();if s.poisoned{return Err(io::Error::other("reopen required"))}s.file.seek(SeekFrom::Start(0))?;let result=io::copy(&mut s.file,&mut out);s.file.seek(SeekFrom::End(0))?;result.map(|_|())}
  pub fn compact_index_to(&self,path:impl AsRef<Path>)->io::Result<()> {let s=self.state.lock().unwrap();let path=path.as_ref();let reservation=OpenOptions::new().write(true).create_new(true).open(path)?;drop(reservation);let mut disk=disk_index::DiskIndex::open(path)?;let mut roots=vec![0];for i in 1..s.versions.len(){let p=s.parents[i][0] as usize;let root=disk.checkpoint(i as u64,roots[p],s.deltas[i].iter().map(|(k,v)|(*k,v.as_ref())))?;roots.push(root);}Ok(())}
  pub fn switch_index(&self,path:impl AsRef<Path>)->io::Result<()> {let mut s=self.state.lock().unwrap();let mut disk=disk_index::DiskIndex::open(path)?;let mut roots=vec![0];for i in 1..s.versions.len(){let p=s.parents[i][0] as usize;roots.push(disk.checkpoint(i as u64,roots[p],s.deltas[i].iter().map(|(k,v)|(*k,v.as_ref())))?);}s.disk=Some(disk);s.roots=roots;Ok(())}
+ pub fn select_index(&self,path:impl AsRef<Path>)->io::Result<()> {let path=std::fs::canonicalize(path)?;let name=path.to_str().ok_or_else(bad)?;let mut s=self.state.lock().unwrap();let mut disk=disk_index::DiskIndex::open(&path)?;let mut roots=vec![0];for i in 1..s.versions.len(){let p=s.parents[i][0] as usize;roots.push(disk.checkpoint(i as u64,roots[p],s.deltas[i].iter().map(|(k,v)|(*k,v.as_ref())))?);}let mut frame=vec![3];frame.extend(name.as_bytes());persist(&mut s,&frame)?;s.disk=Some(disk);s.roots=roots;Ok(())}
  pub fn snapshot(&self,id:u64)->Option<Snapshot>{self.state.lock().unwrap().versions.get(usize::try_from(id).ok()?).cloned()}
  pub fn latest_id(&self)->u64{self.state.lock().unwrap().versions.len() as u64-1}
  pub fn branch_snapshot(&self,branch:&str)->Option<Snapshot>{let s=self.state.lock().unwrap();Some(s.versions[*s.branches.get(branch)? as usize].clone())}
