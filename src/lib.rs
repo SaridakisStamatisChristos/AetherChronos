@@ -1,3 +1,4 @@
+pub mod pages;
 pub mod sql;
 pub mod relational;
 pub mod query;
