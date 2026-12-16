@@ -25,10 +25,10 @@ pub fn branch_history(db:&Database,branch:&str,key:u64,from:u64,until:u64)->io::
  /// Return disjoint effective intervals, applying later assertions first.
  /// The result preserves tombstones and excludes unasserted gaps.
  pub fn effective_intervals(s:&Snapshot,key:u64,from:i64,until:i64)->io::Result<Vec<Assertion>>{
- if from>=until{return Err(invalid())}let raw=s.get(key);let mut a=Vec::new();if let Some(b)=&raw{scan(b,|l,r,value|{if l<until&&from<r{a.push(Assertion{from:l,until:r,value:value.map(|v|v.to_vec())});}})?;}let mut events=std::collections::BTreeMap::<i64,Vec<(bool,usize)>>::new();
- for(i,x)in a.iter().enumerate(){let l=x.from.max(from);let r=x.until.min(until);if l<r{events.entry(l).or_default().push((true,i));events.entry(r).or_default().push((false,i));}}
+ if from>=until{return Err(invalid())}let raw=s.get(key);let mut a=Vec::new();if let Some(b)=&raw{scan(b,|l,r,value|{if l<until&&from<r{a.push((l,r,value));}})?;}let mut events=std::collections::BTreeMap::<i64,Vec<(bool,usize)>>::new();
+ for(i,x)in a.iter().enumerate(){let l=x.0.max(from);let r=x.1.min(until);if l<r{events.entry(l).or_default().push((true,i));events.entry(r).or_default().push((false,i));}}
  let mut active=std::collections::BTreeSet::new();let mut previous=from;let mut out:Vec<Assertion>=Vec::new();
- for(t,changes)in events{if previous<t{if let Some(&i)=active.last(){let x:&Assertion=&a[i];if let Some(last)=out.last_mut(){if last.until==previous&&last.value==x.value{last.until=t;}else{out.push(Assertion{from:previous,until:t,value:x.value.clone()});}}else{out.push(Assertion{from:previous,until:t,value:x.value.clone()});}}}for(add,i)in changes{if add{active.insert(i);}else{active.remove(&i);}}previous=t;}Ok(out)
+ for(t,changes)in events{if previous<t{if let Some(&i)=active.last(){let x=&a[i];if let Some(last)=out.last_mut(){if last.until==previous&&last.value.as_deref()==x.2{last.until=t;}else{out.push(Assertion{from:previous,until:t,value:x.2.map(|v|v.to_vec())});}}else{out.push(Assertion{from:previous,until:t,value:x.2.map(|v|v.to_vec())});}}}for(add,i)in changes{if add{active.insert(i);}else{active.remove(&i);}}previous=t;}Ok(out)
  }
 
 #[cfg(test)]
