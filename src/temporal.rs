@@ -37,3 +37,5 @@ fn effective_raw(raw:Option<std::sync::Arc<[u8]>>,from:i64,until:i64)->io::Resul
 
 #[cfg(test)]
 mod scan_tests {use super::*;#[test]fn rejects_truncated_history(){assert!(scan(&[0;20],|_,_,_|{}).is_err());}#[test]fn empty_history_is_valid(){assert!(scan(&[],|_,_,_|panic!("unexpected assertion")).is_ok());}}
+
+pub(crate) fn validate_bytes(b:&[u8])->io::Result<()>{scan(b,|_,_,_|{})}
