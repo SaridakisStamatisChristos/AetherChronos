@@ -15,31 +15,34 @@ fn insert(&mut self,id:u64,k:u64,v:u64)->io::Result<u64>{if id==0{return self.sa
 pub(crate) fn checkpoint<'a>(&mut self,version:u64,parent:u64,entries:impl IntoIterator<Item=(u64,&'a [u8])>)->io::Result<u64>{let entries:Vec<_>=entries.into_iter().collect();let candidates=self.checkpoints.get(&(version,parent)).cloned().unwrap_or_default();for root in candidates.into_iter().rev(){if self.matches_delta(parent,root,&entries).unwrap_or(false){return Ok(root)}}let mut root=parent;for (k,v) in entries.iter().copied(){root=self.put_buffered(root,k,v)?;}let mut b=Vec::new();for n in [version,parent,root]{b.extend(n.to_le_bytes());}self.pages.append_buffered(5,&b)?;self.pages.flush()?;self.checkpoints.entry((version,parent)).or_default().push(root);Ok(root)}
 // Compare ordered streams, skipping identical immutable subtrees already
 // validated through the parent checkpoint. New nodes are checked locally.
-fn expand(&mut self,stack:&mut Vec<(u64,bool)>,lo:Option<u64>,hi:Option<u64>)->io::Result<()>{
- let (id,emit)=stack.pop().ok_or_else(bad)?;if emit{return Err(bad())}
- let n=self.node(id)?;if lo.is_some_and(|k|n.k<=k)||hi.is_some_and(|k|n.k>=k){return Err(bad())}
+// Each stack item carries the exclusive upper bound of its subtree.
+fn expand(&mut self,stack:&mut Vec<(u64,bool,Option<u64>)>,lo:Option<u64>)->io::Result<()>{
+ let(id,emit,hi)=stack.pop().ok_or_else(bad)?;if emit{return Err(bad())}let n=self.node(id)?;
+ if lo.is_some_and(|k|n.k<=k)||hi.is_some_and(|k|n.k>=k){return Err(bad())}
  let l=self.height(n.l)?;let r=self.height(n.r)?;if l.abs_diff(r)>1||n.h!=1+l.max(r){return Err(bad())}
- if n.r!=0{stack.push((n.r,false))}stack.push((id,true));if n.l!=0{stack.push((n.l,false))}Ok(())
+ if n.r!=0{stack.push((n.r,false,hi))}stack.push((id,true,hi));if n.l!=0{stack.push((n.l,false,Some(n.k)))}Ok(())
 }
 fn matches_delta(&mut self,parent:u64,root:u64,entries:&[(u64,&[u8])])->io::Result<bool>{
- // Exact comparison with the journal delta; no probabilistic fingerprints.
  let mut pending:std::collections::BTreeMap<u64,&[u8]>=entries.iter().copied().collect();
- let mut a=Vec::new();let mut b=Vec::new();if parent!=0{a.push((parent,false))}if root!=0{b.push((root,false))}
+ let mut a=Vec::new();let mut b=Vec::new();if parent!=0{a.push((parent,false,None))}if root!=0{b.push((root,false,None))}
  let mut last=None;
  loop{
-  // A shared subtree may be skipped only if no pending update falls inside it.
-  // Otherwise expand both streams and compare the affected records.
-  if let (Some(&(x,false)),Some(&(y,false)))=(a.last(),b.last()){if x==y&&pending.is_empty()&&a.len()==1&&b.len()==1&&last.is_none(){return Ok(true)}}
-  if let Some(&(_,false))=a.last(){self.expand(&mut a,None,None)?;continue}
-  if let Some(&(_,false))=b.last(){self.expand(&mut b,last,None)?;continue}
-  let old=match a.last(){Some(&(id,true))=>Some(self.node(id)?),_=>None};
-  let new=match b.last(){Some(&(id,true))=>Some(self.node(id)?),_=>None};
-  match(old,new){
-   (None,None)=>return Ok(pending.is_empty()),
-   (Some(o),Some(n)) if o.k==n.k=>{if last.is_some_and(|k|k>=n.k){return Ok(false)}last=Some(n.k);a.pop();b.pop();if let Some(v)=pending.remove(&n.k){if self.get(root,n.k)?.as_deref()!=Some(v){return Ok(false)}}else if o.v!=n.v&&self.get(parent,o.k)?!=self.get(root,n.k)?{return Ok(false)}},
-   (o,Some(n)) if o.is_none_or(|o|n.k<o.k)=>{if last.is_some_and(|k|k>=n.k){return Ok(false)}last=Some(n.k);b.pop();let Some(v)=pending.remove(&n.k)else{return Ok(false)};if self.get(root,n.k)?.as_deref()!=Some(v){return Ok(false)}},
-   _=>return Ok(false)
-  }
+ if let(Some(&(x,false,hx)),Some(&(y,false,hy)))=(a.last(),b.last()){
+ if x==y&&hx==hy{
+ let affected=pending.keys().any(|k|last.is_none_or(|l|*k>l)&&hx.is_none_or(|h|*k<h));
+ if !affected{let mut max=x;loop{let n=self.node(max)?;if n.r==0{if last.is_some_and(|l|n.k<=l)||hx.is_some_and(|h|n.k>=h){return Ok(false)}last=Some(n.k);break}max=n.r;}a.pop();b.pop();continue}
+ }
+ self.expand(&mut a,last)?;self.expand(&mut b,last)?;continue
+ }
+ if let Some(&(_,false,_))=a.last(){self.expand(&mut a,last)?;continue}
+ if let Some(&(_,false,_))=b.last(){self.expand(&mut b,last)?;continue}
+ let old=match a.last(){Some(&(id,true,_))=>Some(self.node(id)?),_=>None};let new=match b.last(){Some(&(id,true,_))=>Some(self.node(id)?),_=>None};
+ match(old,new){
+ (None,None)=>return Ok(pending.is_empty()),
+ (Some(o),Some(n)) if o.k==n.k=>{if last.is_some_and(|k|k>=n.k){return Ok(false)}last=Some(n.k);a.pop();b.pop();if let Some(v)=pending.remove(&n.k){if self.get(root,n.k)?.as_deref()!=Some(v){return Ok(false)}}else if o.v!=n.v&&self.get(parent,o.k)?!=self.get(root,n.k)?{return Ok(false)}},
+ (o,Some(n)) if o.is_none_or(|o|n.k<o.k)=>{if last.is_some_and(|k|k>=n.k){return Ok(false)}last=Some(n.k);b.pop();let Some(v)=pending.remove(&n.k)else{return Ok(false)};if self.get(root,n.k)?.as_deref()!=Some(v){return Ok(false)}},
+ _=>return Ok(false)
+ }
  }
 }
 pub fn put(&mut self,root:u64,k:u64,value:&[u8])->io::Result<u64>{self.put_batch(root, std::iter::once((k,value)))}
