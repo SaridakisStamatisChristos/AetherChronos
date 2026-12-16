@@ -13,7 +13,9 @@ pub fn assert_valid(tx:&mut Transaction,key:u64,a:Assertion)->io::Result<()>{
 
 }
 pub fn assertions(s:&Snapshot,key:u64)->io::Result<Vec<Assertion>>{match s.get_ns(crate::TEMP|key as u128){Some(b)=>decode(&b),None=>Ok(Vec::new())}}
-pub fn valid_at(s:&Snapshot,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{if let Some(b)=s.get_ns(crate::TEMP|key as u128){let mut result=None;scan(&b,|from,until,value|{if from<=time&&time<until{result=value;}})?;Ok(result.map(|v|v.to_vec()))}else{Ok(None)}}
+pub fn valid_at(s:&Snapshot,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{valid_raw(s.get_ns(crate::TEMP|key as u128),time)}
+pub(crate) fn transaction_valid_at(tx:&Transaction,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{valid_raw(tx.get_ns(crate::TEMP|key as u128),time)}
+fn valid_raw(raw:Option<std::sync::Arc<[u8]>>,time:i64)->io::Result<Option<Vec<u8>>>{if let Some(b)=raw{let mut result=None;scan(&b,|from,until,value|{if from<=time&&time<until{result=value;}})?;Ok(result.map(|v|v.to_vec()))}else{Ok(None)}}
 pub fn history(db:&Database,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{
  if from>until||until>db.latest_id(){return Err(invalid())}
  let mut previous=if from==0{None}else{db.snapshot(from-1).ok_or_else(invalid)?.get_ns(crate::TEMP|key as u128)};if let Some(b)=&previous{scan(b,|_,_,_|{})?;}let mut out=Vec::new();
@@ -25,7 +27,9 @@ pub fn branch_history(db:&Database,branch:&str,key:u64,from:u64,until:u64)->io::
  /// Return disjoint effective intervals, applying later assertions first.
  /// The result preserves tombstones and excludes unasserted gaps.
  pub fn effective_intervals(s:&Snapshot,key:u64,from:i64,until:i64)->io::Result<Vec<Assertion>>{
- if from>=until{return Err(invalid())}let raw=s.get_ns(crate::TEMP|key as u128);let mut a=Vec::new();if let Some(b)=&raw{scan(b,|l,r,value|{if l<until&&from<r{a.push((l,r,value));}})?;}let mut events=std::collections::BTreeMap::<i64,Vec<(bool,usize)>>::new();
+ effective_raw(s.get_ns(crate::TEMP|key as u128),from,until)}
+pub(crate) fn transaction_intervals(tx:&Transaction,key:u64,from:i64,until:i64)->io::Result<Vec<Assertion>>{effective_raw(tx.get_ns(crate::TEMP|key as u128),from,until)}
+fn effective_raw(raw:Option<std::sync::Arc<[u8]>>,from:i64,until:i64)->io::Result<Vec<Assertion>>{if from>=until{return Err(invalid())}let mut a=Vec::new();if let Some(b)=&raw{scan(b,|l,r,value|{if l<until&&from<r{a.push((l,r,value));}})?;}let mut events=std::collections::BTreeMap::<i64,Vec<(bool,usize)>>::new();
  for(i,x)in a.iter().enumerate(){let l=x.0.max(from);let r=x.1.min(until);if l<r{events.entry(l).or_default().push((true,i));events.entry(r).or_default().push((false,i));}}
  let mut active=std::collections::BTreeSet::<usize>::new();let mut previous=from;let mut out:Vec<Assertion>=Vec::new();
  for(t,changes)in events{if previous<t{if let Some(&i)=active.last(){let x:&(i64,i64,Option<&[u8]>)=&a[i];if let Some(last)=out.last_mut(){if last.until==previous&&last.value.as_deref()==x.2{last.until=t;}else{out.push(Assertion{from:previous,until:t,value:x.2.map(|v|v.to_vec())});}}else{out.push(Assertion{from:previous,until:t,value:x.2.map(|v|v.to_vec())});}}}for(add,i)in changes{if add{active.insert(i);}else{active.remove(&i);}}previous=t;}Ok(out)

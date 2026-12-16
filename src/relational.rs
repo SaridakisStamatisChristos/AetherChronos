@@ -51,3 +51,5 @@ pub fn scan(s:&Snapshot,name:&str)->io::Result<Vec<Vec<Value>>>{let t=table(s.ge
 
 pub(crate) fn transaction_tables(tx:&Transaction)->io::Result<Vec<Table>>{catalog(tx.get_ns(crate::REL|CATALOG as u128).as_deref().unwrap_or(&[]))}
 pub(crate) fn transaction_select(tx:&Transaction,name:&str,id:i64)->io::Result<Option<Vec<Value>>>{let t=table(tx.get_ns(crate::REL|CATALOG as u128),name)?;tx.get_ns(crate::REL|key(&t,id)? as u128).map(|v|decode(&t,&v)).transpose()}
+
+pub(crate) fn transaction_scan(tx:&Transaction,name:&str)->io::Result<Vec<Vec<Value>>>{let t=table(tx.get_ns(crate::REL|CATALOG as u128),name)?;let lo=u64::from(t.id)<<32;tx.range_ns(crate::REL,lo,lo|u64::from(u32::MAX)).into_iter().map(|(_,v)|decode(&t,&v)).collect()}
