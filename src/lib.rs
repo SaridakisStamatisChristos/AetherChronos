@@ -50,6 +50,7 @@ fn ancestors(s:&State,id:u64)->BTreeSet<u64>{let mut seen=BTreeSet::new();let mu
 impl Database{
  pub fn open(path:impl AsRef<Path>)->io::Result<Self>{
  let mut file=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+ file.try_lock().map_err(|e|io::Error::other(format!("database already locked or unavailable: {e}")))?;
  if file.metadata()?.len()==0{file.write_all(b"CHRONOS2")?;file.sync_all()?;}
  file.seek(SeekFrom::Start(0))?;
  let mut magic=[0;8];file.read_exact(&mut magic)?;if &magic!=b"CHRONOS2"{return Err(bad())}
