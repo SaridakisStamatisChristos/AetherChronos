@@ -17,3 +17,5 @@ pub fn history(db:&Database,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec
  let mut previous=if from==0{Vec::new()}else{assertions(&db.snapshot(from-1).ok_or_else(invalid)?,key)?};let mut out=Vec::new();
  for id in from..=until{let a=assertions(&db.snapshot(id).ok_or_else(invalid)?,key)?;if a!=previous{out.push((id,a.clone()));previous=a;}}Ok(out)
 }
+
+pub fn branch_history(db:&Database,branch:&str,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{if from>until||until>db.latest_id(){return Err(invalid())}let mut previous=Vec::new();let mut out=Vec::new();for id in db.lineage(branch)?{if id>until{break}let a=assertions(&db.snapshot(id).ok_or_else(invalid)?,key)?;if a!=previous&&id>=from{out.push((id,a.clone()));}previous=a;}Ok(out)}
