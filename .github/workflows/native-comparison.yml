@@ -1,0 +1,36 @@
+name: Native SQLite comparison
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'examples/native_comparison.rs'
+      - 'benchmarks/native_sqlite.c'
+      - '.github/workflows/native-comparison.yml'
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          set -o pipefail
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+          mkdir results
+          rustc -Vv > results/environment.txt
+          cc --version >> results/environment.txt
+          lscpu >> results/environment.txt
+          pkg-config --modversion sqlite3 >> results/environment.txt
+          cc -O3 benchmarks/native_sqlite.c -lsqlite3 -o "$RUNNER_TEMP/sqlite-bench"
+          cargo build --release --example native_comparison
+          for n in 10000 100000; do
+            /usr/bin/time -v -o "results/chronos-$n.resources" target/release/examples/native_comparison "$RUNNER_TEMP/chronos-$n.db" "$n" | tee "results/chronos-$n.txt"
+            /usr/bin/time -v -o "results/sqlite-$n.resources" "$RUNNER_TEMP/sqlite-bench" "$RUNNER_TEMP/sqlite-$n.db" "$n" | tee "results/sqlite-$n.txt"
+            stat -c '%n %s' "$RUNNER_TEMP/chronos-$n.db" "$RUNNER_TEMP/chronos-$n.db.pages" "$RUNNER_TEMP/sqlite-$n.db" > "results/storage-$n.txt"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-comparison
+          path: results/
