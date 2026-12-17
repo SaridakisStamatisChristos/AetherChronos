@@ -70,7 +70,11 @@ impl Database{
  file.seek(SeekFrom::Start(0))?;
  let mut magic=[0;8];file.read_exact(&mut magic)?;if &magic!=b"CHRONOS3"{return Err(bad())}
  let end=file.metadata()?.len();let mut s=State{pending_index:None,index_path:None,disk:None,roots:vec![0],deltas:vec![vec![]],file,versions:vec![Snapshot{id:0,root:None}],parents:vec![vec![]],branches:BTreeMap::from([("main".into(),0)]),poisoned:false};
- loop{let start=s.file.stream_position()?;if start==end{break}if end-start<8{s.file.set_len(start)?;s.file.sync_all()?;break}let mut head=[0;8];s.file.read_exact(&mut head)?;let n=u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;if n>LIMIT{return Err(bad())}if end-start-8<n as u64{s.file.set_len(start)?;s.file.sync_all()?;break}let mut b=vec![0;n];s.file.read_exact(&mut b)?;if crc(&b)!=u32::from_le_bytes(head[4..].try_into().unwrap()){return Err(bad())}apply(&mut s,&b)?;}
+ // Read ahead journal frames without changing the authoritative file cursor used for writes.
+ let mut reader=std::io::BufReader::with_capacity(256*1024,s.file.try_clone()?);
+ let mut start=8u64;let mut frame=Vec::new();
+ loop{if start==end{break}if end-start<8{s.file.set_len(start)?;s.file.sync_all()?;break}let mut head=[0;8];reader.read_exact(&mut head)?;let n=u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;if n>LIMIT{return Err(bad())}if end-start-8<n as u64{s.file.set_len(start)?;s.file.sync_all()?;break}frame.resize(n,0);reader.read_exact(&mut frame)?;if crc(&frame)!=u32::from_le_bytes(head[4..].try_into().unwrap()){return Err(bad())}apply(&mut s,&frame)?;start+=8+n as u64;}
+ drop(reader);
  s.file.seek(SeekFrom::End(0))?;Ok(Self{state:RwLock::new(s),identity:Arc::new(())})
  }
  pub fn rebuild_index_to(&self,path:impl AsRef<Path>)->io::Result<()> {self.compact_index_to(&path)?;self.select_index(path)}
