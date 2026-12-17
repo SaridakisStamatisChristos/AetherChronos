@@ -21,10 +21,44 @@ fn left(n:Arc<Node>)->Arc<Node>{let r=n.right.as_ref().unwrap();node(r.key,r.val
 fn right(n:Arc<Node>)->Arc<Node>{let l=n.left.as_ref().unwrap();node(l.key,l.value.clone(),l.left.clone(),Some(node(n.key,n.value.clone(),l.right.clone(),n.right.clone())))}
 fn put(t:&Link,k:u128,v:Arc<StoredValue>)->Link{
  let Some(n)=t else{return Some(node(k,v,None,None))};
- let mut x=match k.cmp(&n.key){std::cmp::Ordering::Less=>node(n.key,n.value.clone(),put(&n.left,k,v),n.right.clone()),std::cmp::Ordering::Greater=>node(n.key,n.value.clone(),n.left.clone(),put(&n.right,k,v)),_=>node(k,v,n.left.clone(),n.right.clone())};
+ let x=match k.cmp(&n.key){std::cmp::Ordering::Less=>node(n.key,n.value.clone(),put(&n.left,k,v),n.right.clone()),std::cmp::Ordering::Greater=>node(n.key,n.value.clone(),n.left.clone(),put(&n.right,k,v)),_=>node(k,v,n.left.clone(),n.right.clone())};
+ balance(x)
+}
+fn balance(mut x: Arc<Node>) -> Link {
  if h(&x.left)-h(&x.right)>1{let l=x.left.as_ref().unwrap();if h(&l.right)>h(&l.left){x=node(x.key,x.value.clone(),Some(left(l.clone())),x.right.clone());}x=right(x);}
  else if h(&x.right)-h(&x.left)>1{let r=x.right.as_ref().unwrap();if h(&r.left)>h(&r.right){x=node(x.key,x.value.clone(),x.left.clone(),Some(right(r.clone())));}x=left(x);}
  Some(x)
+}
+// Join ordered AVL trees around a pivot. Descending only the taller
+// spine keeps rotations local and preserves untouched snapshot subtrees.
+fn join_avl(l: Link, k: u128, v: Arc<StoredValue>, r: Link) -> Link {
+    if h(&l) > h(&r) + 1 {
+        let n = l.unwrap();
+        let child = join_avl(n.right.clone(), k, v, r);
+        return balance(node(n.key, n.value.clone(), n.left.clone(), child));
+    }
+    if h(&r) > h(&l) + 1 {
+        let n = r.unwrap();
+        let child = join_avl(l, k, v, n.left.clone());
+        return balance(node(n.key, n.value.clone(), child, n.right.clone()));
+    }
+    Some(node(k, v, l, r))
+}
+
+fn apply_sorted(tree: &Link, rows: &[(u128, Arc<StoredValue>)]) -> Link {
+    if rows.is_empty() { return tree.clone(); }
+    if rows.len() == 1 { return put(tree, rows[0].0, rows[0].1.clone()); }
+    if let Some(n) = tree {
+        let i = rows.partition_point(|x| x.0 < n.key);
+        let replace = rows.get(i).is_some_and(|x| x.0 == n.key);
+        let value = if replace { rows[i].1.clone() } else { n.value.clone() };
+        let l = apply_sorted(&n.left, &rows[..i]);
+        let r = apply_sorted(&n.right, &rows[i + usize::from(replace)..]);
+        return join_avl(l, n.key, value, r);
+    }
+    let i = rows.len()/2;
+    Some(node(rows[i].0, rows[i].1.clone(),
+        apply_sorted(&None, &rows[..i]), apply_sorted(&None, &rows[i+1..])))
 }
 fn get(t:&Link,k:u128)->Option<Arc<StoredValue>>{let mut p=t.as_ref();while let Some(n)=p{match k.cmp(&n.key){std::cmp::Ordering::Less=>p=n.left.as_ref(),std::cmp::Ordering::Greater=>p=n.right.as_ref(),_=>return Some(n.value.clone())}}None}
 const fn crc_tables()->[[u32;256];8]{let mut t=[[0;256];8];let mut i=0;while i<256{let mut c=i as u32;let mut j=0;while j<8{c=(c>>1)^(0xedb88320 & 0u32.wrapping_sub(c&1));j+=1;}t[0][i]=c;i+=1;}let mut k=1;while k<8{let mut i=0;while i<256{let c=t[k-1][i];t[k][i]=(c>>8)^t[0][(c&255) as usize];i+=1;}k+=1;}t}
@@ -62,7 +96,13 @@ fn apply(s:&mut State,mut b:&[u8])->io::Result<()>{
  if tag==1{if !b.is_empty()||s.branches.contains_key(&branch){return Err(bad())}s.branches.insert(branch,parent);return Ok(())}
  if tag!=0&&tag!=2&&tag!=4{return Err(bad())}if s.branches.get(&branch)!=Some(&parent){return Err(bad())}
  let mut parents=vec![parent];if tag==2{let p=u64read(&mut b)?;if p>=s.versions.len() as u64{return Err(bad())}parents.push(p);}
- let mut root=base.root;let mut changes=Vec::new();let mut seen=BTreeSet::new();while !b.is_empty(){let k=u128::from_le_bytes(take(&mut b,16)?.try_into().unwrap());if k>>64>2||!seen.insert(k){return Err(bad())}let n=u32::from_le_bytes(take(&mut b,4)?.try_into().unwrap()) as usize;let value:Arc<StoredValue>=if tag==4&&n&0x80000000!=0{let suffix=take(&mut b,n&0x7fffffff)?;if suffix.is_empty(){return Err(bad())}let previous=get(&root,k).ok_or_else(bad)?;let size=previous.len.checked_add(suffix.len()).ok_or_else(bad)?;if size>LIMIT-20{return Err(bad())}Arc::new(StoredValue{prefix:Some(previous),suffix:Arc::from(suffix),len:size,temporal_bounds:Default::default()})}else{StoredValue::full(Arc::from(take(&mut b,n)?))};root=put(&root,k,value.clone());changes.push((k,value));}
+ let root=base.root;let mut changes=Vec::new();while !b.is_empty(){let k=u128::from_le_bytes(take(&mut b,16)?.try_into().unwrap());if k>>64>2{return Err(bad())}let n=u32::from_le_bytes(take(&mut b,4)?.try_into().unwrap()) as usize;let value:Arc<StoredValue>=if tag==4&&n&0x80000000!=0{let suffix=take(&mut b,n&0x7fffffff)?;if suffix.is_empty(){return Err(bad())}let previous=get(&root,k).ok_or_else(bad)?;let size=previous.len.checked_add(suffix.len()).ok_or_else(bad)?;if size>LIMIT-20{return Err(bad())}Arc::new(StoredValue{prefix:Some(previous),suffix:Arc::from(suffix),len:size,temporal_bounds:Default::default()})}else{StoredValue::full(Arc::from(take(&mut b,n)?))};changes.push((k,value));}
+ // Each journal key is unique, so all suffixes resolve against the parent.
+ if !changes.windows(2).all(|p| p[0].0 < p[1].0) {
+     changes.sort_unstable_by_key(|x| x.0);
+     if changes.windows(2).any(|p| p[0].0 == p[1].0) { return Err(bad()); }
+ }
+ let root = apply_sorted(&root, &changes);
  let id=s.versions.len() as u64;let diskroot=if let Some(d)=s.disk.as_mut(){match d.checkpoint_stored(id,s.roots[parent as usize],&changes){Ok(r)=>r,Err(_)=>{s.disk=None;0}}}else{0};s.roots.push(diskroot);s.deltas.push(changes);s.versions.push(Snapshot{id,root});s.parents.push(parents);s.branches.insert(branch,id);Ok(())
 }
 fn persist(s:&mut State,b:&[u8])->io::Result<()>{if s.poisoned{return Err(io::Error::other("reopen after failed write"))}if b.len()>LIMIT{return Err(bad())}let mut frame=Vec::new();frame.extend((b.len() as u32).to_le_bytes());frame.extend(crc(b).to_le_bytes());frame.extend(b);if let Err(e)=s.file.write_all(&frame).and_then(|_|s.file.sync_all()){s.poisoned=true;return Err(e)}if let Err(e)=apply(s,b){s.poisoned=true;return Err(e)}Ok(())}
@@ -102,7 +142,7 @@ impl Database{
  if let Some(d)=s.disk.as_ref(){if let Ok(v)=d.temporal_at(s.roots[i],key,time){return Ok(v)}drop(s);let mut s=self.state.write().unwrap();if let Some(d)=s.disk.as_ref(){if let Ok(v)=d.temporal_at(s.roots[i],key,time){return Ok(v)}s.disk=None;}return temporal::valid_at(&s.versions[i],key,time)}
  temporal::valid_at(snap,key,time)
  }
- pub fn disk_get(&self,id:u64,key:u64)->io::Result<Option<Vec<u8>>>{if self.state.read().unwrap().pending_index.is_some(){self.ensure_index()?;}let s=self.state.read().unwrap();let root=*s.roots.get(usize::try_from(id).map_err(|_|bad())?).ok_or_else(bad)?;s.disk.as_ref().ok_or_else(||io::Error::other("index not enabled"))?.get_ns(root,key as u128)}
+ pub fn disk_get(&self,id:u64,key:u64)->io::Result<Option<Vec<u8>>>{let mut s=self.state.read().unwrap();if s.pending_index.is_some(){drop(s);self.ensure_index()?;s=self.state.read().unwrap();}let root=*s.roots.get(usize::try_from(id).map_err(|_|bad())?).ok_or_else(bad)?;s.disk.as_ref().ok_or_else(||io::Error::other("index not enabled"))?.get_ns(root,key as u128)}
  pub fn index_enabled(&self)->bool{self.state.read().unwrap().disk.is_some()}
  pub fn read_at(&self,id:u64,key:u64)->io::Result<Option<Vec<u8>>>{self.read_ns(id,key as u128)} fn read_ns(&self,id:u64,key:u128)->io::Result<Option<Vec<u8>>>{let i=usize::try_from(id).map_err(|_|bad())?;let s=self.state.read().unwrap();let root=*s.roots.get(i).ok_or_else(bad)?;if let Some(d)=s.disk.as_ref(){if let Ok(v)=d.get_ns(root,key){return Ok(v)}drop(s);let mut s=self.state.write().unwrap();if let Some(d)=s.disk.as_ref(){if let Ok(v)=d.get_ns(s.roots[i],key){return Ok(v)}s.disk=None;}return Ok(s.versions[i].get_ns(key).map(|v|v.to_vec()))}Ok(s.versions[i].get_ns(key).map(|v|v.to_vec()))}
  pub fn export_snapshot(&self,id:u64,mut out:impl Write)->io::Result<()>{let s=self.snapshot(id).ok_or_else(bad)?;let mut all=BTreeSet::new();keys(&s.root,&mut all);out.write_all(b"CHREXP02")?;out.write_all(&(all.len() as u64).to_le_bytes())?;for k in all{let v=s.get_ns(k).ok_or_else(bad)?;let mut b=Vec::new();encode(&mut b,k,&v)?;out.write_all(&b)?;out.write_all(&crc(&b).to_le_bytes())?;}Ok(())}
@@ -133,7 +173,11 @@ impl Database{
  pub fn begin(&self)->Transaction{self.begin_branch("main").unwrap()}
  pub fn begin_branch(&self,branch:&str)->io::Result<Transaction>{Ok(Transaction{base:self.branch_snapshot(branch).ok_or_else(bad)?,branch:branch.into(),identity:self.identity.clone(),writes:BTreeMap::new(),appends:BTreeMap::new()})}
  pub fn create_branch(&self,branch:&str,from:u64)->io::Result<()>{let mut s=self.state.write().unwrap();if s.branches.contains_key(branch)||from>=s.versions.len() as u64{return Err(bad())}let mut b=header(1,branch)?;b.extend(from.to_le_bytes());persist(&mut s,&b)}
- pub fn commit(&self,tx:Transaction)->io::Result<u64>{let mut s=self.state.write().unwrap();if !Arc::ptr_eq(&self.identity,&tx.identity){return Err(io::Error::other("foreign transaction"))}let parent=*s.branches.get(&tx.branch).ok_or_else(bad)?;let current=&s.versions[parent as usize];for &k in tx.writes.keys().chain(tx.appends.keys()){if !match(get(&current.root,k),get(&tx.base.root,k)){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(&a,&b),_=>false}{return Err(io::Error::other("write conflict"))}}let mut b=header(4,&tx.branch)?;b.extend(parent.to_le_bytes());let mut appends=tx.appends;for(k,v)in tx.writes{let v=if let Some(suffix)=appends.remove(&k){let mut full=v.to_vec();full.extend(suffix);Arc::<[u8]>::from(full)}else{v};if let Some(old)=current.get_ns(k){if v.len()<=LIMIT-20&&v.len()>old.len()&&v.starts_with(&old){let suffix=&v[old.len()..];if b.len()>LIMIT-20-suffix.len(){return Err(bad())}b.extend(k.to_le_bytes());b.extend(((suffix.len() as u32)|0x80000000).to_le_bytes());b.extend(suffix);continue;}}encode(&mut b,k,&v)?;}for(k,suffix)in appends{if get(&current.root,k).is_some(){if b.len()>LIMIT-20-suffix.len(){return Err(bad())}b.extend(k.to_le_bytes());b.extend(((suffix.len() as u32)|0x80000000).to_le_bytes());b.extend(suffix);}else{encode(&mut b,k,&suffix)?;}}persist(&mut s,&b)?;Ok(s.versions.len() as u64-1)}
+ pub fn commit(&self,tx:Transaction)->io::Result<u64>{let mut s=self.state.write().unwrap();if !Arc::ptr_eq(&self.identity,&tx.identity){return Err(io::Error::other("foreign transaction"))}let parent=*s.branches.get(&tx.branch).ok_or_else(bad)?;let current=&s.versions[parent as usize];if parent != tx.base.id {for &k in tx.writes.keys().chain(tx.appends.keys()){if !match(get(&current.root,k),get(&tx.base.root,k)){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(&a,&b),_=>false}{return Err(io::Error::other("write conflict"))}}}let mut b=header(4,&tx.branch)?;b.extend(parent.to_le_bytes());let mut appends=tx.appends;
+ let mut edge = current.root.as_deref();
+ let mut last_key = None;
+ while let Some(n) = edge { last_key = Some(n.key); edge = n.right.as_deref(); }
+ for(k,v)in tx.writes{let v=if let Some(suffix)=appends.remove(&k){let mut full=v.to_vec();full.extend(suffix);Arc::<[u8]>::from(full)}else{v};if let Some(old)=last_key.filter(|&max| k <= max).and_then(|_| current.get_ns(k)){if v.len()<=LIMIT-20&&v.len()>old.len()&&v.starts_with(&old){let suffix=&v[old.len()..];if b.len()>LIMIT-20-suffix.len(){return Err(bad())}b.extend(k.to_le_bytes());b.extend(((suffix.len() as u32)|0x80000000).to_le_bytes());b.extend(suffix);continue;}}encode(&mut b,k,&v)?;}for(k,suffix)in appends{if get(&current.root,k).is_some(){if b.len()>LIMIT-20-suffix.len(){return Err(bad())}b.extend(k.to_le_bytes());b.extend(((suffix.len() as u32)|0x80000000).to_le_bytes());b.extend(suffix);}else{encode(&mut b,k,&suffix)?;}}persist(&mut s,&b)?;Ok(s.versions.len() as u64-1)}
  pub fn merge(&self,source:&str,target:&str,resolution:Resolution)->io::Result<u64>{let mut s=self.state.write().unwrap();let a=*s.branches.get(target).ok_or_else(bad)?;let b=*s.branches.get(source).ok_or_else(bad)?;let aa=ancestors(&s,a);let bb=ancestors(&s,b);let common:Vec<_>=aa.intersection(&bb).copied().collect();let mut maximal=Vec::new();for &i in common.iter().rev(){if !maximal.iter().any(|&j|ancestors(&s,j).contains(&i)){maximal.push(i);}}if maximal.len()!=1{return Err(io::Error::other("ambiguous merge base"))}let base=&s.versions[maximal[0] as usize];let ours=&s.versions[a as usize];let theirs=&s.versions[b as usize];let (catalog,rows)=relational::merge_schema_rows(base,ours,theirs,resolution)?;let mut all=BTreeSet::new();changed_keys(&ours.root,&theirs.root,&mut all);let mut frame=header(2,target)?;frame.extend(a.to_le_bytes());frame.extend(b.to_le_bytes());if ours.get_ns(REL|u64::MAX as u128).as_deref().unwrap_or(&[])!=catalog.as_slice(){encode(&mut frame,REL|u64::MAX as u128,&catalog)?;}for(k,v)in rows{encode(&mut frame,REL|k as u128,&v)?;}for k in all{if k>>64==1{continue}let(x,y,z)=(base.get_ns(k),ours.get_ns(k),theirs.get_ns(k));if y==z||z==x{continue}if y!=x{match resolution{Resolution::Reject=>return Err(io::Error::other(format!("merge conflict at key {k}"))),Resolution::Ours=>continue,Resolution::Theirs=>{}}}if let Some(v)=z{encode(&mut frame,k,&v)?;}}persist(&mut s,&frame)?;Ok(s.versions.len() as u64-1)}
  /// Compare all namespaces without conflating identical logical keys.
  pub fn diff_all(&self,a:u64,b:u64)->io::Result<Vec<NamespaceChange>>{let a=self.snapshot(a).ok_or_else(bad)?;let b=self.snapshot(b).ok_or_else(bad)?;let mut all=BTreeSet::new();changed_keys(&a.root,&b.root,&mut all);let mut out=Vec::new();for k in all{let before=a.get_ns(k);let after=b.get_ns(k);if before!=after{let namespace=match k>>64{0=>Namespace::Raw,1=>Namespace::Relational,2=>Namespace::Temporal,_=>return Err(bad())};out.push(NamespaceChange{namespace,key:k as u64,before,after});}}Ok(out)}
@@ -197,5 +241,42 @@ mod snapshot_length_tests {
         }
         drop(db);
         std::fs::remove_file(path)
+    }
+}
+
+#[cfg(test)]
+mod bulk_avl_tests {
+    use super::*;
+    #[test]
+    fn interleaved_updates_preserve_snapshots_and_avl_bounds() {
+        fn validate(t: &Link, out: &mut Vec<u128>) -> i32 {
+            let Some(n) = t else { return 0 };
+            let l = validate(&n.left, out);
+            out.push(n.key);
+            let r = validate(&n.right, out);
+            assert!((l-r).abs() <= 1);
+            assert_eq!(n.height, 1 + l.max(r));
+            n.height
+        }
+        let mut tree = None;
+        let mut known = BTreeSet::new();
+        for (start, step, count) in [(5000u128, 2u128, 1000u128), (0,1,4096),
+                                     (4000,3,2000), (9999,1,501), (0,5,1700)] {
+            let old = tree.clone();
+            let rows: Vec<_> = (0..count).map(|i| {
+                (start + i*step, StoredValue::full(Arc::from(i.to_le_bytes().as_slice())))
+            }).collect();
+            tree = apply_sorted(&tree, &rows);
+            let mut keys = Vec::new();
+            validate(&old, &mut keys);
+            assert!(keys.into_iter().eq(known.iter().copied()));
+            for (k,v) in rows {
+                known.insert(k);
+                assert!(Arc::ptr_eq(&get(&tree,k).unwrap(), &v));
+            }
+            let mut keys = Vec::new();
+            validate(&tree, &mut keys);
+            assert!(keys.into_iter().eq(known.iter().copied()));
+        }
     }
 }
