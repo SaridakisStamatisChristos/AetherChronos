@@ -42,3 +42,5 @@ pub(crate) fn validate_bytes(b:&[u8])->io::Result<()>{scan(b,|_,_,_|{})}
 
 pub(crate) fn chunk_bounds(b:&[u8])->io::Result<Option<(i64,i64)>>{let mut bounds:Option<(i64,i64)>=None;scan(b,|l,r,_|bounds=Some(bounds.map_or((l,r),|(a,z)|(a.min(l),z.max(r)))))?;Ok(bounds)}
 pub(crate) fn valid_bytes(b:&[u8],time:i64)->io::Result<Option<Vec<u8>>>{let mut result=None;scan(b,|l,r,v|{if l<=time&&time<r{result=v.map(|x|x.to_vec());}})?;Ok(result)}
+
+pub(crate) fn match_bytes(b:&[u8],time:i64)->io::Result<(bool,Option<Vec<u8>>)>{let mut matched=false;let mut result=None;scan(b,|l,r,v|{if l<=time&&time<r{matched=true;result=v.map(|x|x.to_vec());}})?;Ok((matched,result))}
