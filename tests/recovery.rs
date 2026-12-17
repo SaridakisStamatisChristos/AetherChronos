@@ -254,8 +254,9 @@ fn indexed_reads_are_correct_and_unblocked_during_checkpoints() -> io::Result<()
     }
     db.commit(t)?;
     let stop = Arc::new(AtomicBool::new(false));
+    let commits = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let writer = {
-        let (db, stop) = (db.clone(), stop.clone());
+        let (db, stop, commits) = (db.clone(), stop.clone(), commits.clone());
         std::thread::spawn(move || {
             let mut i = 0u64;
             while !stop.load(Ordering::Relaxed) {
@@ -264,12 +265,22 @@ fn indexed_reads_are_correct_and_unblocked_during_checkpoints() -> io::Result<()
                 t.put(1_000_000 + i, vec![(i % 251) as u8; 20_000]);
                 db.commit(t).unwrap();
                 i += 1;
+                commits.store(i, Ordering::Relaxed);
             }
-            i
         })
     };
+    // Keep reading until the writer has made real progress: fsync speed varies
+    // by orders of magnitude between machines, so a fixed read count does not
+    // guarantee overlap with index checkpoints.
+    let started = Instant::now();
     let mut samples = Vec::new();
-    for round in 0..3000u64 {
+    let mut round = 0u64;
+    while round < 3000 || commits.load(Ordering::Relaxed) < 20 {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "writer stalled at {} commits",
+            commits.load(Ordering::Relaxed)
+        );
         let id = db.latest_id();
         let k = round % 256;
         let start = Instant::now();
@@ -282,11 +293,11 @@ fn indexed_reads_are_correct_and_unblocked_during_checkpoints() -> io::Result<()
                 .expect("committed value");
             assert_eq!(newest, vec![((id - 2) % 251) as u8; 20_000]);
         }
+        round += 1;
     }
     stop.store(true, Ordering::Relaxed);
-    let commits = writer.join().unwrap();
+    writer.join().unwrap();
     assert!(db.index_enabled(), "index stayed healthy");
-    assert!(commits > 10, "writer made progress: {commits}");
     samples.sort();
     let p99 = samples[samples.len() * 99 / 100];
     assert!(
