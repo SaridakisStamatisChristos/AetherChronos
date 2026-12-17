@@ -101,7 +101,17 @@ pub(crate) fn checkpoint_stored(&mut self,version:u64,parent:u64,entries:&[(u128
  let mut b=Vec::new();for n in [version,parent,root]{b.extend(n.to_le_bytes());}self.pages.append_buffered(5,&b)?;self.pages.flush()?;self.checkpoints.entry((version,parent)).or_default().push(root);Ok(root)
 }
 fn put_buffered(&mut self,root:u64,k:u128,value:&[u8])->io::Result<u64>{if value.len()>64*1024*1024{return Err(bad())}let existing=self.value_id(root,k)?;if existing!=0&&self.load_value(existing)?.as_slice()==value{return Ok(root)}if value.len()<=7{return self.insert(root,k,inline(value))}if value.len()<=SMALL{let id=STAGED|self.small.len() as u64;self.small.push(value.to_vec());return self.insert(root,k,id)}let old=existing;let next=if old!=0&&old&(INLINE|SLOT|STAGED)==0{let previous=self.load_value(old)?;if value==previous.as_slice(){old}else if value.starts_with(&previous){let suffix=self.store_chunks(&value[previous.len()..])?;let mut b=old.to_le_bytes().to_vec();b.extend(suffix.to_le_bytes());self.pages.append_buffered(6,&b)?}else{self.store_chunks(value)?}}else{self.store_chunks(value)?};self.insert(root,k,next)}
-pub(crate) fn temporal_at(&self,root:u64,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{let id=self.value_id(root,crate::TEMP|key as u128)?;if id==0{return Ok(None)}crate::temporal::valid_bytes(&self.load_value(id)?,time)}
+pub(crate) fn temporal_at(&self,root:u64,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{
+ let mut id=self.value_id(root,crate::TEMP|key as u128)?;if id==0{return Ok(None)}
+ let mut found=false;let mut result=None;let mut total=0usize;
+ loop{if id&(INLINE|SLOT|STAGED)!=0{let raw=self.load_value(id)?;let (matched,value)=crate::temporal::match_bytes(&raw,time)?;if matched&&!found{result=value;}break}
+ let(t,b)=self.pages.read(id)?;if !matches!(t,6|10){let raw=self.load_value(id)?;let (matched,value)=crate::temporal::match_bytes(&raw,time)?;if matched&&!found{result=value;}break}
+ if (t==6&&b.len()!=16)||(t==10&&b.len()!=32){return Err(bad())}let p=num(&b,0);let z=num(&b,8);if p==0||z==0||p>=id||z>=id{return Err(bad())}
+ let raw=self.load_value(z)?;total=total.checked_add(raw.len()).filter(|n|*n<=64*1024*1024).ok_or_else(bad)?;
+ let bounds=crate::temporal::chunk_bounds(&raw)?;if t==10&&bounds!=Some((num(&b,16) as i64,num(&b,24) as i64)){return Err(bad())}
+ if !found&&bounds.is_some_and(|(l,h)|l<=time&&time<h){let(m,v)=crate::temporal::match_bytes(&raw,time)?;if m{found=true;result=v;}}id=p;
+ }Ok(result)
+}
 pub fn get(&mut self,root:u64,k:u64)->io::Result<Option<Vec<u8>>>{self.get_ns(root,k as u128)}
 pub(crate) fn get_ns(&self,root:u64,k:u128)->io::Result<Option<Vec<u8>>>{let id=self.value_id(root,k)?;if id==0{Ok(None)}else{self.load_value(id).map(Some)}}
 
