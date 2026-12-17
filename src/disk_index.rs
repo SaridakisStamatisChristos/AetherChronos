@@ -101,16 +101,50 @@ pub(crate) fn checkpoint_stored(&mut self,version:u64,parent:u64,entries:&[(u128
  let mut b=Vec::new();for n in [version,parent,root]{b.extend(n.to_le_bytes());}self.pages.append_buffered(5,&b)?;self.pages.flush()?;self.checkpoints.entry((version,parent)).or_default().push(root);Ok(root)
 }
 fn put_buffered(&mut self,root:u64,k:u128,value:&[u8])->io::Result<u64>{if value.len()>64*1024*1024{return Err(bad())}let existing=self.value_id(root,k)?;if existing!=0&&self.load_value(existing)?.as_slice()==value{return Ok(root)}if value.len()<=7{return self.insert(root,k,inline(value))}if value.len()<=SMALL{let id=STAGED|self.small.len() as u64;self.small.push(value.to_vec());return self.insert(root,k,id)}let old=existing;let next=if old!=0&&old&(INLINE|SLOT|STAGED)==0{let previous=self.load_value(old)?;if value==previous.as_slice(){old}else if value.starts_with(&previous){let suffix=self.store_chunks(&value[previous.len()..])?;let mut b=old.to_le_bytes().to_vec();b.extend(suffix.to_le_bytes());self.pages.append_buffered(6,&b)?}else{self.store_chunks(value)?}}else{self.store_chunks(value)?};self.insert(root,k,next)}
-pub(crate) fn temporal_at(&self,root:u64,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{
- let mut id=self.value_id(root,crate::TEMP|key as u128)?;if id==0{return Ok(None)}
- let mut found=false;let mut result=None;let mut total=0usize;
- loop{if id&(INLINE|SLOT|STAGED)!=0{let raw=self.load_value(id)?;let (matched,value)=crate::temporal::match_bytes(&raw,time)?;if matched&&!found{result=value;}break}
- let(t,b)=self.pages.read(id)?;if !matches!(t,6|10){let raw=self.load_value(id)?;let (matched,value)=crate::temporal::match_bytes(&raw,time)?;if matched&&!found{result=value;}break}
- if (t==6&&b.len()!=16)||(t==10&&b.len()!=32){return Err(bad())}let p=num(&b,0);let z=num(&b,8);if p==0||z==0||p>=id||z>=id{return Err(bad())}
- let raw=self.load_value(z)?;total=total.checked_add(raw.len()).filter(|n|*n<=64*1024*1024).ok_or_else(bad)?;
- let bounds=crate::temporal::chunk_bounds(&raw)?;if t==10&&bounds!=Some((num(&b,16) as i64,num(&b,24) as i64)){return Err(bad())}
- if !found&&bounds.is_some_and(|(l,h)|l<=time&&time<h){let(m,v)=crate::temporal::match_bytes(&raw,time)?;if m{found=true;result=v;}}id=p;
- }Ok(result)
+fn account_fragment(total: usize, len: usize) -> io::Result<usize> {
+    if len == 0 { return Err(bad()); }
+    total.checked_add(len).filter(|&n| n <= crate::LIMIT).ok_or_else(bad)
+}
+
+pub(crate) fn temporal_at(&self, root: u64, key: u64, time: i64) -> io::Result<Option<Vec<u8>>> {
+    let mut id = self.value_id(root, crate::TEMP | key as u128)?;
+    if id == 0 { return Ok(None); }
+    let mut total = 0;
+    // The outer Option distinguishes a matching tombstone from no match.
+    let mut hit = None;
+    while id & (INLINE | SLOT | STAGED) == 0 {
+        let (kind, bytes) = self.pages.read(id)?;
+        let expected = match kind {
+            6 => 16,
+            10 => 32,
+            _ => break,
+        };
+        if bytes.len() != expected { return Err(bad()); }
+        let parent = num(&bytes, 0);
+        let suffix = num(&bytes, 8);
+        if parent == 0 || suffix == 0 || parent >= id || suffix >= id {
+            return Err(bad());
+        }
+        let raw = self.load_value(suffix)?;
+        total = Self::account_fragment(total, raw.len())?;
+        let bounds = crate::temporal::chunk_bounds(&raw)?.ok_or_else(bad)?;
+        if kind == 10 && bounds != (num(&bytes, 16) as i64, num(&bytes, 24) as i64) {
+            return Err(bad());
+        }
+        if hit.is_none() && bounds.0 <= time && time < bounds.1 {
+            let (matched, value) = crate::temporal::match_bytes(&raw, time)?;
+            if matched { hit = Some(value); }
+        }
+        id = parent;
+    }
+    let base = self.load_value(id)?;
+    // Empty standalone histories are valid, empty descriptor children are not.
+    if total != 0 { Self::account_fragment(total, base.len())?; }
+    if let Some(value) = hit {
+        crate::temporal::validate_bytes(&base)?;
+        return Ok(value);
+    }
+    crate::temporal::valid_bytes(&base, time)
 }
 pub fn get(&mut self,root:u64,k:u64)->io::Result<Option<Vec<u8>>>{self.get_ns(root,k as u128)}
 pub(crate) fn get_ns(&self,root:u64,k:u128)->io::Result<Option<Vec<u8>>>{let id=self.value_id(root,k)?;if id==0{Ok(None)}else{self.load_value(id).map(Some)}}
@@ -146,3 +180,38 @@ mod packed_tree_tests {
 #[cfg(test)]mod clock_tests{use super::*;#[test]fn clock_is_bounded_and_counts_hits(){let mut c=ClockCache::new(2);let n=Arc::new(Node::Leaf(vec![(1,1)]));c.insert(1,n.clone());c.insert(2,n.clone());assert!(c.get(1).is_some());c.insert(3,n);assert_eq!(c.map.len(),2);assert_eq!(c.stats.evictions,1);assert_eq!(c.stats.hits,1);assert!(c.get(99).is_none());assert_eq!(c.stats.misses,1);}}
 
 #[cfg(test)]mod coalescing_tests{use super::*;#[test]fn repeated_keys_and_noop_roots(){let p=std::env::temp_dir().join(format!("chronos-coalesce-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let mut d=DiskIndex::open(&p).unwrap();let a=d.put_batch(0,[(1,b"first".as_slice()),(1,b"last".as_slice())]).unwrap();assert_eq!(d.get(a,1).unwrap(),Some(b"last".to_vec()));let count=d.pages.count();let b=d.put(a,1,b"last").unwrap();assert_eq!(a,b);assert_eq!(count,d.pages.count());drop(d);std::fs::remove_file(p).unwrap();}}
+
+#[cfg(test)]
+mod temporal_descriptor_tests {
+    use super::*;
+
+    #[test]
+    fn history_budget_includes_base() {
+        let used = DiskIndex::account_fragment(0, crate::LIMIT - 21).unwrap();
+        assert_eq!(DiskIndex::account_fragment(used, 21).unwrap(), crate::LIMIT);
+        assert!(DiskIndex::account_fragment(used, 22).is_err());
+        assert!(DiskIndex::account_fragment(usize::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn reject_empty_children_even_after_a_tombstone_match() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "chronos-empty-child-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let mut disk = DiskIndex::open(&path)?;
+        let empty = disk.store_chunks(&[])?;
+        let mut tombstone = [0u8; 21];
+        tombstone[8] = 1;
+        let valid = disk.store_chunks(&tombstone)?;
+        for (parent, suffix) in [(empty, valid), (valid, empty)] {
+            let mut bytes = parent.to_le_bytes().to_vec();
+            bytes.extend(suffix.to_le_bytes());
+            let descriptor = disk.pages.append_buffered(6, &bytes)?;
+            let root = disk.insert(0, crate::TEMP, descriptor)?;
+            assert_eq!(disk.temporal_at(root, 0, 0).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+        drop(disk);
+        std::fs::remove_file(path)
+    }
+}
