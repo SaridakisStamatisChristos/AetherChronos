@@ -4,15 +4,22 @@ use std::{collections::BTreeMap, fs, io, path::PathBuf, sync::Barrier};
 struct Dir(PathBuf);
 impl Dir {
     fn new(name: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("chronos-f-{name}-{}-{}",
-            std::process::id(), std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let p = std::env::temp_dir().join(format!(
+            "chronos-f-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         fs::create_dir(&p).unwrap();
         Self(p)
     }
 }
 impl Drop for Dir {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 type Model = BTreeMap<u64, Vec<u8>>;
@@ -69,14 +76,24 @@ fn differential_forks_conflicts_and_replay() -> io::Result<()> {
                 main.insert(key, value.clone());
             }
         }
-        let id = db.merge(&name, "main", if theirs { Resolution::Theirs } else { Resolution::Ours })?;
+        let id = db.merge(
+            &name,
+            "main",
+            if theirs {
+                Resolution::Theirs
+            } else {
+                Resolution::Ours
+            },
+        )?;
         check(&db, id, &main)?;
         versions.push((id, main.clone()));
     }
     drop(db);
     let db = Database::open_indexed(journal, index)?;
     db.verify_replay()?;
-    for (id, model) in versions { check(&db, id, &model)?; }
+    for (id, model) in versions {
+        check(&db, id, &model)?;
+    }
     Ok(())
 }
 
@@ -115,8 +132,14 @@ fn readers_pin_versions_while_writers_publish() -> io::Result<()> {
 }
 
 // CHRONOS3 tag-4 frames encoded independently using the 7177f2b format and IEEE CRC32.
-const FIRST: &[u8] = &[37,0,0,0,64,131,215,150,4,4,109,97,105,110,0,0,0,0,0,0,0,0,7,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,1,2,3];
-const SECOND: &[u8] = &[37,0,0,0,50,203,208,161,4,4,109,97,105,110,1,0,0,0,0,0,0,0,7,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,4,5,6];
+const FIRST: &[u8] = &[
+    37, 0, 0, 0, 64, 131, 215, 150, 4, 4, 109, 97, 105, 110, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1, 2, 3,
+];
+const SECOND: &[u8] = &[
+    37, 0, 0, 0, 50, 203, 208, 161, 4, 4, 109, 97, 105, 110, 1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 4, 5, 6,
+];
 
 #[test]
 fn legacy_journal_rebuild_and_every_last_frame_cut() -> io::Result<()> {
@@ -128,16 +151,19 @@ fn legacy_journal_rebuild_and_every_last_frame_cut() -> io::Result<()> {
         let db = Database::open(&path)?;
         let complete = cut == SECOND.len();
         assert_eq!(db.latest_id(), if complete { 2 } else { 1 });
-        assert_eq!(db.journal_bytes()?, (prefix.len() + if complete { cut } else { 0 }) as u64);
-        assert_eq!(db.read_at(1, 7)?, Some(vec![1,2,3]));
+        assert_eq!(
+            db.journal_bytes()?,
+            (prefix.len() + if complete { cut } else { 0 }) as u64
+        );
+        assert_eq!(db.read_at(1, 7)?, Some(vec![1, 2, 3]));
     }
     let before = fs::read(&path)?;
     let db = Database::open(&path)?;
     db.rebuild_index_to(dir.0.join("new.pages"))?;
     drop(db);
     let db = Database::open_managed(&path)?;
-    assert_eq!(db.disk_get(1, 7)?, Some(vec![1,2,3]));
-    assert_eq!(db.disk_get(2, 7)?, Some(vec![4,5,6]));
+    assert_eq!(db.disk_get(1, 7)?, Some(vec![1, 2, 3]));
+    assert_eq!(db.disk_get(2, 7)?, Some(vec![4, 5, 6]));
     db.verify_replay()?;
     // Windows enforces the journal lock across handles in the same process.
     drop(db);
@@ -146,13 +172,40 @@ fn legacy_journal_rebuild_and_every_last_frame_cut() -> io::Result<()> {
 }
 
 #[test]
-fn corrupt_complete_frames_are_never_silently_truncated() -> io::Result<()> {
+fn corrupt_final_frames_are_quarantined_never_silently_dropped() -> io::Result<()> {
     let dir = Dir::new("crc");
     let path = dir.0.join("db");
     for i in 4..SECOND.len() {
         let mut bad = SECOND.to_vec();
         bad[i] ^= 0x80;
         let bytes = [b"CHRONOS3".as_slice(), FIRST, &bad].concat();
+        fs::write(&path, &bytes)?;
+        // Strict opening refuses and leaves every byte in place.
+        assert!(
+            matches!(Database::open_strict(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData)
+        );
+        assert_eq!(fs::read(&path)?, bytes);
+        // Recovering opening keeps the valid prefix and preserves the rest.
+        let db = Database::open(&path)?;
+        let r = db.recovery().cloned().expect("recovery is reported");
+        assert_eq!(r.offset, (8 + FIRST.len()) as u64);
+        assert_eq!(r.bytes, bad.len() as u64);
+        assert_eq!(fs::read(&r.quarantine)?, bad);
+        drop(db);
+        assert_eq!(fs::read(&path)?, [b"CHRONOS3".as_slice(), FIRST].concat());
+        fs::remove_file(&r.quarantine)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn corrupt_frames_before_the_tail_always_fail() -> io::Result<()> {
+    let dir = Dir::new("crc-mid");
+    let path = dir.0.join("db");
+    for i in 4..FIRST.len() {
+        let mut bad = FIRST.to_vec();
+        bad[i] ^= 0x80;
+        let bytes = [b"CHRONOS3".as_slice(), &bad, SECOND].concat();
         fs::write(&path, &bytes)?;
         assert!(matches!(Database::open(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData));
         assert_eq!(fs::read(&path)?, bytes);

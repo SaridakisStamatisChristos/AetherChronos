@@ -13,7 +13,7 @@ Baseline ea2dc06: CI 52 green. New changes require CI.
 | SQL lexer/parser, typed rows, historical reads | implemented subset; no general scans or joins |
 | CLI, import/export, backup | implemented |
 | Compaction | sidecar rebuild and managed selection; journal history retained |
-| Crash tests | torn tails and corruption; exhaustive fault injection outstanding |
+| Crash tests | journal: exhaustive crash-point injection, zero-filled and stale tails, repeated crashes, mid-journal corruption, injected write failure; index sidecar: existing crash matrix |
 | Million-record benchmark | journal mode measured, CI run 49909844819 |
-| Indexed, concurrent, historical and merge benchmarks | outstanding |
+| Indexed, concurrent, historical and merge benchmarks | native comparison measured (RELEASE.md); merge-base and reader-latency regression tests; others outstanding |
 | Release | outstanding |

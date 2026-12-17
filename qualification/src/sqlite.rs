@@ -9,11 +9,21 @@ extern "C" {
     fn sqlite3_open(name: *const c_char, db: *mut Handle) -> c_int;
     fn sqlite3_close(db: Handle) -> c_int;
     fn sqlite3_libversion() -> *const c_char;
-    fn sqlite3_prepare_v2(db: Handle, sql: *const c_char, n: c_int, stmt: *mut Handle,
-                          tail: *mut *const c_char) -> c_int;
+    fn sqlite3_prepare_v2(
+        db: Handle,
+        sql: *const c_char,
+        n: c_int,
+        stmt: *mut Handle,
+        tail: *mut *const c_char,
+    ) -> c_int;
     fn sqlite3_bind_int64(stmt: Handle, i: c_int, val: i64) -> c_int;
-    fn sqlite3_bind_blob(stmt: Handle, i: c_int, bytes: *const c_void, len: c_int,
-                         destructor: Option<unsafe extern "C" fn(Handle)>) -> c_int;
+    fn sqlite3_bind_blob(
+        stmt: Handle,
+        i: c_int,
+        bytes: *const c_void,
+        len: c_int,
+        destructor: Option<unsafe extern "C" fn(Handle)>,
+    ) -> c_int;
     fn sqlite3_step(stmt: Handle) -> c_int;
     fn sqlite3_column_bytes(stmt: Handle, col: c_int) -> c_int;
     fn sqlite3_column_blob(stmt: Handle, col: c_int) -> *const u8;
@@ -23,27 +33,53 @@ extern "C" {
 }
 pub struct Db(Handle);
 pub struct Stmt<'a>(Handle, std::marker::PhantomData<&'a Db>);
-impl Drop for Db { fn drop(&mut self) { unsafe { sqlite3_close(self.0); } } }
-impl Drop for Stmt<'_> { fn drop(&mut self) { unsafe { sqlite3_finalize(self.0); } } }
+impl Drop for Db {
+    fn drop(&mut self) {
+        unsafe {
+            sqlite3_close(self.0);
+        }
+    }
+}
+impl Drop for Stmt<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            sqlite3_finalize(self.0);
+        }
+    }
+}
 
 impl Db {
     pub fn open(path: &str) -> Self {
         let path = CString::new(path).unwrap();
         let mut db = null_mut();
-        unsafe { assert_eq!(sqlite3_open(path.as_ptr(), &mut db), 0); }
+        unsafe {
+            assert_eq!(sqlite3_open(path.as_ptr(), &mut db), 0);
+        }
         let db = Db(db);
-        assert_eq!(db.prepare("PRAGMA journal_mode=DELETE").read(), b"delete".to_vec());
+        assert_eq!(
+            db.prepare("PRAGMA journal_mode=DELETE").read(),
+            b"delete".to_vec()
+        );
         db.prepare("PRAGMA synchronous=FULL").run();
         assert_eq!(db.prepare("PRAGMA synchronous").read(), b"2".to_vec());
         db
     }
     pub fn version() -> String {
-        unsafe { CStr::from_ptr(sqlite3_libversion()).to_string_lossy().into_owned() }
+        unsafe {
+            CStr::from_ptr(sqlite3_libversion())
+                .to_string_lossy()
+                .into_owned()
+        }
     }
     pub fn prepare(&self, sql: &str) -> Stmt<'_> {
         let sql = CString::new(sql).unwrap();
         let mut stmt = null_mut();
-        unsafe { assert_eq!(sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut stmt, null_mut()), 0); }
+        unsafe {
+            assert_eq!(
+                sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut stmt, null_mut()),
+                0
+            );
+        }
         assert!(!stmt.is_null());
         Stmt(stmt, std::marker::PhantomData)
     }
@@ -79,7 +115,9 @@ impl Stmt<'_> {
         }
     }
     pub fn get(&mut self, k: u64) -> Vec<u8> {
-        unsafe { assert_eq!(sqlite3_bind_int64(self.0, 1, k as i64), 0); }
+        unsafe {
+            assert_eq!(sqlite3_bind_int64(self.0, 1, k as i64), 0);
+        }
         self.read()
     }
 }
