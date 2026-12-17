@@ -39,3 +39,6 @@ fn effective_raw(raw:Option<std::sync::Arc<[u8]>>,from:i64,until:i64)->io::Resul
 mod scan_tests {use super::*;#[test]fn rejects_truncated_history(){assert!(scan(&[0;20],|_,_,_|{}).is_err());}#[test]fn empty_history_is_valid(){assert!(scan(&[],|_,_,_|panic!("unexpected assertion")).is_ok());}}
 
 pub(crate) fn validate_bytes(b:&[u8])->io::Result<()>{scan(b,|_,_,_|{})}
+
+pub(crate) fn chunk_bounds(b:&[u8])->io::Result<Option<(i64,i64)>>{let mut bounds:Option<(i64,i64)>=None;scan(b,|l,r,_|bounds=Some(bounds.map_or((l,r),|(a,z)|(a.min(l),z.max(r)))))?;Ok(bounds)}
+pub(crate) fn valid_bytes(b:&[u8],time:i64)->io::Result<Option<Vec<u8>>>{let mut result=None;scan(b,|l,r,v|{if l<=time&&time<r{result=v.map(|x|x.to_vec());}})?;Ok(result)}
