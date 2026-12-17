@@ -1,4 +1,17 @@
-# AetherChronos 0.1.0 release candidate
+# AetherChronos 0.2.0
+
+## Changes since 0.1.0
+
+- Crash recovery: zero-filled tails and torn final frames are quarantined to `<journal>.torn-<offset>` and truncated instead of making the database unopenable. Corruption before the final frame still fails. `Database::recovery()` reports what was removed; `Database::open_strict` keeps the old refuse-everything behaviour.
+- Frames are validated before they are made durable.
+- Merge-base search is linear in history length (previously quadratic: 1.3 s at 8,000 transactions).
+- Commit fsync no longer blocks snapshot readers: the journal, index and state have separate locks.
+- New journals synchronize their parent directory. Lock poisoning no longer cascades into panics; a writer panic refuses further writes until reopen.
+- Code formatted with rustfmt; clippy clean under `-D warnings`; CI lint job added.
+
+The journal format is unchanged from 0.1.0.
+
+## 0.1.0 release candidate
 
 All 24 implementation targets have candidate commits. Release acceptance remains conditional on the integrated release qualification workflow for the exact candidate SHA.
 
