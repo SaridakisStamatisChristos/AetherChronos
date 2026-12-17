@@ -11,20 +11,39 @@
 - Indexed reads no longer wait for page-index writes: the index writer and a read-only handle are separated.
 - Exhaustive crash-point fault injection for the journal and an injected write-failure test.
 - `lib.rs` split into `tree`, `crc` and `journal` modules.
+- Durable commits overwrite pre-allocated journal space, so each sync need not commit a new file size; compact commit frames shrink journals about 3×; the page index is maintained by a background thread and is no longer synced on every commit.
 - Code formatted with rustfmt; clippy clean under `-D warnings`; CI lint job added.
 
 ## Measured comparison (0.2.0)
 
-`examples/native_comparison.rs` against `benchmarks/native_sqlite.c` (both: 1,000 rows per transaction, full durability; SQLite `journal_mode=DELETE`, `synchronous=FULL`), three runs each, on one 2-core Linux container:
+All runs are fully durable: SQLite uses `synchronous=FULL`; Chronos syncs its journal on every commit. Workloads: `examples/native_comparison.rs` against `benchmarks/native_sqlite.c` (1,000 rows per transaction, then 100,000 random lookups), and `examples/single_row_commits.rs` against `benchmarks/sqlite_single_row.c` (one row per transaction). SQLite 3.45.1. "Here" is a 2-core Linux container whose ext4 is mounted `nobarrier`, which understates sync cost for both engines; "CI" is GitHub's ubuntu-latest runner via the native comparison workflow.
+
+**One row per transaction (commits per second, median)**
+
+| | Here (5 runs × 10,000) | CI (3 runs × 3,000) |
+|---|---|---|
+| Chronos, journal only | 24,400 | 6,700 |
+| Chronos, indexed | 17,600 | 6,400 |
+| SQLite WAL | 15,100 | 3,800 |
+| SQLite DELETE | 2,500 | 830 |
+
+**1,000 rows per transaction (seconds, median)**
 
 | Rows | Chronos insert | SQLite insert | Chronos lookup | SQLite lookup |
 |---|---|---|---|---|
-| 100,000 | 0.080–0.086 s | 0.089–0.113 s | 0.031–0.042 s | 0.220–0.296 s |
-| 1,000,000 | 0.75–0.78 s | 0.94–0.96 s | 0.28–0.31 s | 0.34–0.40 s |
+| 100,000 (here) | 0.042 | 0.089 | 0.037 | 0.250 |
+| 1,000,000 (here) | 0.47 | 1.03 | 0.30 | 0.34 |
+| 100,000 (CI, one run) | 0.068 | 0.197 | 0.040 | 0.345 |
 
-This is one narrow key-value workload on one machine with fast fsync; it is not a general performance claim. Chronos retains full history and SQLite is a general SQL engine. Re-run the native-comparison workflow on your target hardware before relying on it.
+**Footprint at 1,000,000 rows (here)**
 
-The journal format is unchanged from 0.1.0.
+| | Chronos | SQLite |
+|---|---|---|
+| Disk, journal only | 10 MB | 17 MB |
+| Disk, journal and index | 53 MB | 17 MB |
+| Peak memory | 270 MB | 13 MB |
+
+Chronos keeps every version of every row in memory and, when indexed, a second on-disk copy; SQLite keeps only current rows and reads through a small page cache. Matching SQLite on memory would need history that is not resident, a different storage design. Small databases occupy at least 1 MiB because the journal reserves space ahead. These are narrow key-value workloads; SQLite is a general SQL engine. Re-run the workflow on your hardware before relying on them.
 
 ## 0.1.0 release candidate
 
