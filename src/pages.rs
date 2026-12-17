@@ -2,14 +2,18 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 #[cfg(unix)]
-fn read_at(f: &File, b: &mut [u8], off: u64) -> io::Result<()> {
+pub(crate) fn read_at(f: &File, b: &mut [u8], off: u64) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
     f.read_exact_at(b, off)
 }
 #[cfg(windows)]
-fn read_at(f: &File, mut b: &mut [u8], mut off: u64) -> io::Result<()> {
+pub(crate) fn read_at(f: &File, mut b: &mut [u8], mut off: u64) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !b.is_empty() {
         match f.seek_read(b, off) {
@@ -25,7 +29,7 @@ fn read_at(f: &File, mut b: &mut [u8], mut off: u64) -> io::Result<()> {
     Ok(())
 }
 #[cfg(not(any(unix, windows)))]
-fn read_at(_f: &File, _b: &mut [u8], _off: u64) -> io::Result<()> {
+pub(crate) fn read_at(_f: &File, _b: &mut [u8], _off: u64) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 pub const PAGE_SIZE: usize = 4096;
@@ -39,6 +43,10 @@ pub struct Pages {
     pending: Vec<u8>,
     count: u64,
     poisoned: bool,
+    /// Pages written to the file, shared with read handles.
+    durable: Arc<AtomicU64>,
+    /// A read handle sees only `durable` pages and never writes.
+    reader: bool,
 }
 impl Pages {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
@@ -74,10 +82,31 @@ impl Pages {
             pending: Vec::new(),
             count: complete - 1,
             poisoned: false,
+            durable: Arc::new(AtomicU64::new(complete - 1)),
+            reader: false,
         })
     }
+    /// A handle for concurrent reads of pages already written to the file.
+    /// It shares no buffer with the writer and cannot append.
+    pub(crate) fn reader(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            pending: Vec::new(),
+            count: 0,
+            poisoned: true,
+            durable: self.durable.clone(),
+            reader: true,
+        })
+    }
+    fn visible(&self) -> u64 {
+        if self.reader {
+            self.durable.load(Ordering::Acquire)
+        } else {
+            self.count
+        }
+    }
     pub(crate) fn kind_hint(&self, id: u64) -> io::Result<u8> {
-        if id == 0 || id > self.count {
+        if id == 0 || id > self.visible() {
             return Err(bad());
         }
         if let Some(page) = self.pending_page(id) {
@@ -92,7 +121,7 @@ impl Pages {
         Ok(b[0])
     }
     pub fn count(&self) -> u64 {
-        self.count
+        self.visible()
     }
     pub fn append(&mut self, kind: u8, payload: &[u8]) -> io::Result<u64> {
         let id = self.append_buffered(kind, payload)?;
@@ -130,6 +159,7 @@ impl Pages {
             return Err(e);
         }
         self.pending.clear();
+        self.durable.store(self.count, Ordering::Release);
         Ok(())
     }
 
@@ -168,7 +198,7 @@ impl Pages {
     }
 
     pub fn read(&self, id: u64) -> io::Result<(u8, Vec<u8>)> {
-        if id == 0 || id > self.count {
+        if id == 0 || id > self.visible() {
             return Err(bad());
         }
         let mut p = [0; PAGE_SIZE];

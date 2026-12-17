@@ -7,7 +7,22 @@
 - Merge-base search is linear in history length (previously quadratic: 1.3 s at 8,000 transactions).
 - Commit fsync no longer blocks snapshot readers: the journal, index and state have separate locks.
 - New journals synchronize their parent directory. Lock poisoning no longer cascades into panics; a writer panic refuses further writes until reopen.
+- Unreadable journal tails are classified by a forward scan for later valid frames, so mid-journal corruption is never mistaken for an interrupted write, and partial frames followed by zeros or stale data are recovered.
+- Indexed reads no longer wait for page-index writes: the index writer and a read-only handle are separated.
+- Exhaustive crash-point fault injection for the journal and an injected write-failure test.
+- `lib.rs` split into `tree`, `crc` and `journal` modules.
 - Code formatted with rustfmt; clippy clean under `-D warnings`; CI lint job added.
+
+## Measured comparison (0.2.0)
+
+`examples/native_comparison.rs` against `benchmarks/native_sqlite.c` (both: 1,000 rows per transaction, full durability; SQLite `journal_mode=DELETE`, `synchronous=FULL`), three runs each, on one 2-core Linux container:
+
+| Rows | Chronos insert | SQLite insert | Chronos lookup | SQLite lookup |
+|---|---|---|---|---|
+| 100,000 | 0.080–0.086 s | 0.089–0.113 s | 0.031–0.042 s | 0.220–0.296 s |
+| 1,000,000 | 0.75–0.78 s | 0.94–0.96 s | 0.28–0.31 s | 0.34–0.40 s |
+
+This is one narrow key-value workload on one machine with fast fsync; it is not a general performance claim. Chronos retains full history and SQLite is a general SQL engine. Re-run the native-comparison workflow on your target hardware before relying on it.
 
 The journal format is unchanged from 0.1.0.
 

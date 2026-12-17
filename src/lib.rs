@@ -1,256 +1,23 @@
+mod crc;
 pub mod disk_index;
+mod journal;
 pub mod pages;
 pub mod query;
 pub mod relational;
 pub mod sql;
 pub mod temporal;
+mod tree;
+use crc::crc;
+use journal::*;
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
+use tree::*;
 const REL: u128 = 1u128 << 64;
 const TEMP: u128 = 2u128 << 64;
-type Link = Option<Arc<Node>>;
-#[derive(Debug)]
-struct StoredValue {
-    prefix: Option<Arc<StoredValue>>,
-    suffix: Arc<[u8]>,
-    len: usize,
-    temporal_bounds: std::sync::OnceLock<Option<(i64, i64)>>,
-}
-impl StoredValue {
-    fn full(v: Arc<[u8]>) -> Arc<Self> {
-        Arc::new(Self {
-            len: v.len(),
-            prefix: None,
-            suffix: v,
-            temporal_bounds: Default::default(),
-        })
-    }
-    fn bytes(&self) -> Arc<[u8]> {
-        if self.prefix.is_none() {
-            return self.suffix.clone();
-        }
-        let mut parts = vec![self.suffix.as_ref()];
-        let mut p = self.prefix.as_deref();
-        while let Some(x) = p {
-            parts.push(&x.suffix);
-            p = x.prefix.as_deref();
-        }
-        let mut out = Vec::with_capacity(self.len);
-        for x in parts.into_iter().rev() {
-            out.extend_from_slice(x);
-        }
-        out.into()
-    }
-}
-// Release uniquely owned prefix chains iteratively to avoid stack overflow.
-impl Drop for StoredValue {
-    fn drop(&mut self) {
-        let mut next = self.prefix.take();
-        while let Some(prefix) = next {
-            match Arc::try_unwrap(prefix) {
-                Ok(mut value) => next = value.prefix.take(),
-                Err(shared) => {
-                    drop(shared);
-                    break;
-                }
-            }
-        }
-    }
-}
-impl PartialEq for StoredValue {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other) || (self.len == other.len && self.bytes() == other.bytes())
-    }
-}
-impl Eq for StoredValue {}
-#[derive(Debug)]
-struct Node {
-    key: u128,
-    value: Arc<StoredValue>,
-    left: Link,
-    right: Link,
-    height: i32,
-}
-fn h(n: &Link) -> i32 {
-    n.as_ref().map_or(0, |n| n.height)
-}
-fn node(k: u128, v: Arc<StoredValue>, l: Link, r: Link) -> Arc<Node> {
-    Arc::new(Node {
-        key: k,
-        value: v,
-        height: 1 + h(&l).max(h(&r)),
-        left: l,
-        right: r,
-    })
-}
-fn left(n: Arc<Node>) -> Arc<Node> {
-    let r = n.right.as_ref().unwrap();
-    node(
-        r.key,
-        r.value.clone(),
-        Some(node(n.key, n.value.clone(), n.left.clone(), r.left.clone())),
-        r.right.clone(),
-    )
-}
-fn right(n: Arc<Node>) -> Arc<Node> {
-    let l = n.left.as_ref().unwrap();
-    node(
-        l.key,
-        l.value.clone(),
-        l.left.clone(),
-        Some(node(
-            n.key,
-            n.value.clone(),
-            l.right.clone(),
-            n.right.clone(),
-        )),
-    )
-}
-fn put(t: &Link, k: u128, v: Arc<StoredValue>) -> Link {
-    let Some(n) = t else {
-        return Some(node(k, v, None, None));
-    };
-    let x = match k.cmp(&n.key) {
-        std::cmp::Ordering::Less => {
-            node(n.key, n.value.clone(), put(&n.left, k, v), n.right.clone())
-        }
-        std::cmp::Ordering::Greater => {
-            node(n.key, n.value.clone(), n.left.clone(), put(&n.right, k, v))
-        }
-        _ => node(k, v, n.left.clone(), n.right.clone()),
-    };
-    balance(x)
-}
-fn balance(mut x: Arc<Node>) -> Link {
-    if h(&x.left) - h(&x.right) > 1 {
-        let l = x.left.as_ref().unwrap();
-        if h(&l.right) > h(&l.left) {
-            x = node(
-                x.key,
-                x.value.clone(),
-                Some(left(l.clone())),
-                x.right.clone(),
-            );
-        }
-        x = right(x);
-    } else if h(&x.right) - h(&x.left) > 1 {
-        let r = x.right.as_ref().unwrap();
-        if h(&r.left) > h(&r.right) {
-            x = node(
-                x.key,
-                x.value.clone(),
-                x.left.clone(),
-                Some(right(r.clone())),
-            );
-        }
-        x = left(x);
-    }
-    Some(x)
-}
-// Join ordered AVL trees around a pivot. Descending only the taller
-// spine keeps rotations local and preserves untouched snapshot subtrees.
-fn join_avl(l: Link, k: u128, v: Arc<StoredValue>, r: Link) -> Link {
-    if h(&l) > h(&r) + 1 {
-        let n = l.unwrap();
-        let child = join_avl(n.right.clone(), k, v, r);
-        return balance(node(n.key, n.value.clone(), n.left.clone(), child));
-    }
-    if h(&r) > h(&l) + 1 {
-        let n = r.unwrap();
-        let child = join_avl(l, k, v, n.left.clone());
-        return balance(node(n.key, n.value.clone(), child, n.right.clone()));
-    }
-    Some(node(k, v, l, r))
-}
-
-fn apply_sorted(tree: &Link, rows: &[(u128, Arc<StoredValue>)]) -> Link {
-    if rows.is_empty() {
-        return tree.clone();
-    }
-    if rows.len() == 1 {
-        return put(tree, rows[0].0, rows[0].1.clone());
-    }
-    if let Some(n) = tree {
-        let i = rows.partition_point(|x| x.0 < n.key);
-        let replace = rows.get(i).is_some_and(|x| x.0 == n.key);
-        let value = if replace {
-            rows[i].1.clone()
-        } else {
-            n.value.clone()
-        };
-        let l = apply_sorted(&n.left, &rows[..i]);
-        let r = apply_sorted(&n.right, &rows[i + usize::from(replace)..]);
-        return join_avl(l, n.key, value, r);
-    }
-    let i = rows.len() / 2;
-    Some(node(
-        rows[i].0,
-        rows[i].1.clone(),
-        apply_sorted(&None, &rows[..i]),
-        apply_sorted(&None, &rows[i + 1..]),
-    ))
-}
-fn get(t: &Link, k: u128) -> Option<Arc<StoredValue>> {
-    let mut p = t.as_ref();
-    while let Some(n) = p {
-        match k.cmp(&n.key) {
-            std::cmp::Ordering::Less => p = n.left.as_ref(),
-            std::cmp::Ordering::Greater => p = n.right.as_ref(),
-            _ => return Some(n.value.clone()),
-        }
-    }
-    None
-}
-const fn crc_tables() -> [[u32; 256]; 8] {
-    let mut t = [[0; 256]; 8];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            c = (c >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(c & 1));
-            j += 1;
-        }
-        t[0][i] = c;
-        i += 1;
-    }
-    let mut k = 1;
-    while k < 8 {
-        let mut i = 0;
-        while i < 256 {
-            let c = t[k - 1][i];
-            t[k][i] = (c >> 8) ^ t[0][(c & 255) as usize];
-            i += 1;
-        }
-        k += 1;
-    }
-    t
-}
-static CRC_TABLES: [[u32; 256]; 8] = crc_tables();
-fn crc(b: &[u8]) -> u32 {
-    let t = &CRC_TABLES;
-    let mut c = !0u32;
-    let mut chunks = b.chunks_exact(8);
-    for x in &mut chunks {
-        let a = c ^ u32::from_le_bytes(x[..4].try_into().unwrap());
-        c = t[7][(a & 255) as usize]
-            ^ t[6][((a >> 8) & 255) as usize]
-            ^ t[5][((a >> 16) & 255) as usize]
-            ^ t[4][(a >> 24) as usize]
-            ^ t[3][x[4] as usize]
-            ^ t[2][x[5] as usize]
-            ^ t[1][x[6] as usize]
-            ^ t[0][x[7] as usize];
-    }
-    for &v in chunks.remainder() {
-        c = (c >> 8) ^ t[0][((c ^ v as u32) & 255) as usize];
-    }
-    !c
-}
 fn bad() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Chronos journal")
 }
@@ -335,58 +102,13 @@ impl State {
             && self.index_path == other.index_path
     }
 }
-/// The authoritative journal. Its mutex serialises every mutation and is held
-/// across write and fsync.
-struct Journal {
-    file: File,
-    poisoned: bool,
-}
-impl Journal {
-    /// Append one checksummed frame and make it durable. Any failure poisons the
-    /// handle: the on-disk tail is then unknown and the database must be reopened.
-    fn append(&mut self, b: &[u8]) -> io::Result<()> {
-        if self.poisoned {
-            return Err(io::Error::other("reopen after failed write"));
-        }
-        if b.is_empty() || b.len() > LIMIT {
-            return Err(bad());
-        }
-        let mut frame = Vec::with_capacity(8 + b.len());
-        frame.extend((b.len() as u32).to_le_bytes());
-        frame.extend(crc(b).to_le_bytes());
-        frame.extend(b);
-        if let Err(e) = self
-            .file
-            .write_all(&frame)
-            .and_then(|_| self.file.sync_data())
-        {
-            self.poisoned = true;
-            return Err(e);
-        }
-        Ok(())
-    }
-}
-/// The optional derived page index and the index root of every version.
+/// What readers need from the optional derived page index: a read-only
+/// handle and the index root of every published version. Its lock is held only
+/// to copy these out or to publish a new root, never across file I/O.
 struct IndexState {
-    disk: Option<disk_index::DiskIndex>,
+    disk: Option<Arc<disk_index::DiskIndex>>,
     roots: Vec<u64>,
     pending: Option<PathBuf>,
-}
-impl IndexState {
-    fn checkpoint(&mut self, id: u64, parent: u64, changes: &[(u128, Arc<StoredValue>)]) {
-        let root = match self.disk.as_mut() {
-            Some(d) => match d.checkpoint_stored(id, self.roots[parent as usize], changes) {
-                Ok(r) => r,
-                // The index is derived: losing it never loses committed data.
-                Err(_) => {
-                    self.disk = None;
-                    0
-                }
-            },
-            None => 0,
-        };
-        self.roots.push(root);
-    }
 }
 /// What journal recovery removed from the end of the file on open.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -400,29 +122,16 @@ pub struct Recovery {
 }
 /// An embedded temporal database.
 ///
-/// Locks are always taken in the order `journal`, `index`, `state`, and a later
-/// lock is never held while an earlier one is acquired.
+/// Locks are always taken in the order `journal`, `indexer`, `index`, `state`,
+/// and an earlier lock is never acquired while a later one is held.
 pub struct Database {
     journal: Mutex<Journal>,
+    /// The page-index writer. Only mutations, which hold `journal`, use it.
+    indexer: Mutex<Option<disk_index::DiskIndex>>,
     index: RwLock<IndexState>,
     state: RwLock<State>,
     identity: Arc<()>,
     recovery: Option<Recovery>,
-}
-/// A validated journal frame, ready to be published.
-enum Entry {
-    IndexPath(PathBuf),
-    Branch {
-        name: String,
-        from: u64,
-    },
-    Commit {
-        id: u64,
-        branch: String,
-        parents: Vec<u64>,
-        root: Link,
-        changes: Vec<(u128, Arc<StoredValue>)>,
-    },
 }
 /// A deferred journal handle. Opening validates the file header and acquires the
 /// database lock; replay is performed once when the caller requests the database.
@@ -518,320 +227,6 @@ impl Transaction {
         Ok(())
     }
 }
-fn take<'a>(b: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
-    if n > b.len() {
-        return Err(bad());
-    }
-    let (a, r) = b.split_at(n);
-    *b = r;
-    Ok(a)
-}
-fn u64read(b: &mut &[u8]) -> io::Result<u64> {
-    Ok(u64::from_le_bytes(take(b, 8)?.try_into().unwrap()))
-}
-fn name(b: &mut &[u8]) -> io::Result<String> {
-    let n = take(b, 1)?[0] as usize;
-    let s = std::str::from_utf8(take(b, n)?).map_err(|_| bad())?;
-    if s.is_empty() {
-        return Err(bad());
-    }
-    Ok(s.to_owned())
-}
-fn header(tag: u8, branch: &str) -> io::Result<Vec<u8>> {
-    if branch.is_empty() || branch.len() > 255 {
-        return Err(bad());
-    }
-    let mut b = vec![tag, branch.len() as u8];
-    b.extend(branch.as_bytes());
-    Ok(b)
-}
-/// Validate a journal frame against the current state without changing it.
-///
-/// Every frame is decoded before it is written, so the journal never holds a
-/// durable frame that replay would reject.
-fn decode(s: &State, mut b: &[u8]) -> io::Result<Entry> {
-    let tag = take(&mut b, 1)?[0];
-    if tag == 3 {
-        let p = std::str::from_utf8(b).map_err(|_| bad())?;
-        if p.is_empty() {
-            return Err(bad());
-        }
-        return Ok(Entry::IndexPath(p.into()));
-    }
-    let branch = name(&mut b)?;
-    let parent = u64read(&mut b)?;
-    let base = s
-        .versions
-        .get(usize::try_from(parent).map_err(|_| bad())?)
-        .ok_or_else(bad)?;
-    if tag == 1 {
-        if !b.is_empty() || s.branches.contains_key(&branch) {
-            return Err(bad());
-        }
-        return Ok(Entry::Branch {
-            name: branch,
-            from: parent,
-        });
-    }
-    if tag != 0 && tag != 2 && tag != 4 {
-        return Err(bad());
-    }
-    if s.branches.get(&branch) != Some(&parent) {
-        return Err(bad());
-    }
-    let mut parents = vec![parent];
-    if tag == 2 {
-        let p = u64read(&mut b)?;
-        if p >= s.versions.len() as u64 {
-            return Err(bad());
-        }
-        parents.push(p);
-    }
-    let root = &base.root;
-    let mut changes = Vec::new();
-    while !b.is_empty() {
-        let k = u128::from_le_bytes(take(&mut b, 16)?.try_into().unwrap());
-        if k >> 64 > 2 {
-            return Err(bad());
-        }
-        let n = u32::from_le_bytes(take(&mut b, 4)?.try_into().unwrap()) as usize;
-        let value: Arc<StoredValue> = if tag == 4 && n & 0x8000_0000 != 0 {
-            let suffix = take(&mut b, n & 0x7fff_ffff)?;
-            if suffix.is_empty() {
-                return Err(bad());
-            }
-            let previous = get(root, k).ok_or_else(bad)?;
-            let size = previous.len.checked_add(suffix.len()).ok_or_else(bad)?;
-            if size > LIMIT - 20 {
-                return Err(bad());
-            }
-            Arc::new(StoredValue {
-                prefix: Some(previous),
-                suffix: Arc::from(suffix),
-                len: size,
-                temporal_bounds: Default::default(),
-            })
-        } else {
-            StoredValue::full(Arc::from(take(&mut b, n)?))
-        };
-        changes.push((k, value));
-    }
-    // Each journal key is unique, so all suffixes resolve against the parent.
-    if !changes.windows(2).all(|p| p[0].0 < p[1].0) {
-        changes.sort_unstable_by_key(|x| x.0);
-        if changes.windows(2).any(|p| p[0].0 == p[1].0) {
-            return Err(bad());
-        }
-    }
-    Ok(Entry::Commit {
-        id: s.versions.len() as u64,
-        root: apply_sorted(root, &changes),
-        branch,
-        parents,
-        changes,
-    })
-}
-/// Publish a decoded entry. Infallible: all validation happened in `decode`.
-fn publish(s: &mut State, e: Entry) {
-    match e {
-        Entry::IndexPath(p) => s.index_path = Some(p),
-        Entry::Branch { name, from } => {
-            s.branches.insert(name, from);
-        }
-        Entry::Commit {
-            id,
-            branch,
-            parents,
-            root,
-            changes,
-        } => {
-            debug_assert_eq!(id, s.versions.len() as u64);
-            s.deltas.push(changes);
-            s.versions.push(Snapshot { id, root });
-            s.parents.push(parents);
-            s.branches.insert(branch, id);
-        }
-    }
-}
-/// Write the journal header to an empty file and make the new file durable.
-fn initialise_header(file: &mut File, path: &Path) -> io::Result<()> {
-    if file.metadata()?.len() == 0 {
-        file.write_all(MAGIC)?;
-        file.sync_all()?;
-        sync_parent(path)?;
-    }
-    file.seek(SeekFrom::Start(0))?;
-    let mut magic = [0; 8];
-    file.read_exact(&mut magic)?;
-    if &magic != MAGIC {
-        return Err(bad());
-    }
-    Ok(())
-}
-const MAGIC: &[u8; 8] = b"CHRONOS3";
-/// How replay treats an unreadable end of the journal.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TailPolicy {
-    /// Report the tail so the caller can quarantine and truncate it.
-    Recover,
-    /// Treat any unreadable byte as corruption.
-    Strict,
-}
-/// Result of scanning a journal.
-struct Replayed {
-    state: State,
-    /// Offset of the first byte that is not part of a valid frame.
-    valid_end: u64,
-}
-fn corrupt(offset: u64) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("invalid Chronos journal: corrupt frame at byte {offset}"),
-    )
-}
-/// True when every byte of `file` from `from` to `to` is zero.
-fn zero_range(file: &File, from: u64, to: u64) -> io::Result<bool> {
-    let mut r = io::BufReader::new(file);
-    r.seek(SeekFrom::Start(from))?;
-    let mut left = to - from;
-    let mut buf = [0u8; 64 * 1024];
-    while left > 0 {
-        let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-        r.read_exact(&mut buf[..n])?;
-        if buf[..n].iter().any(|&x| x != 0) {
-            return Ok(false);
-        }
-        left -= n as u64;
-    }
-    Ok(true)
-}
-/// Replay every frame of a journal into a fresh state.
-///
-/// An unreadable *tail* is one of: an incomplete header, a frame whose declared
-/// length runs past the end of the file, a final frame whose checksum fails, or
-/// a run of zero bytes to the end of the file (left by some filesystems after a
-/// power loss). Under `TailPolicy::Recover` replay stops there and reports the
-/// offset. Anything unreadable *before* the final frame is corruption and is
-/// always an error, as is a checksum-valid frame that does not decode.
-fn replay(file: &File, policy: TailPolicy) -> io::Result<Replayed> {
-    let end = file.metadata()?.len();
-    let mut reader = io::BufReader::with_capacity(256 * 1024, file);
-    reader.seek(SeekFrom::Start(0))?;
-    let mut magic = [0; 8];
-    reader.read_exact(&mut magic)?;
-    if &magic != MAGIC {
-        return Err(bad());
-    }
-    let mut s = State::new();
-    let mut pos = 8u64;
-    let mut frame = Vec::new();
-    while pos < end {
-        let rest = end - pos;
-        let tail = if rest < 8 {
-            true
-        } else {
-            let mut head = [0; 8];
-            reader.read_exact(&mut head)?;
-            let n = u32::from_le_bytes(head[..4].try_into().unwrap()) as u64;
-            if n == 0 || n > LIMIT as u64 {
-                zero_range(file, pos, end)?
-            } else if n > rest - 8 {
-                true
-            } else {
-                frame.resize(n as usize, 0);
-                reader.read_exact(&mut frame)?;
-                if crc(&frame) == u32::from_le_bytes(head[4..].try_into().unwrap()) {
-                    let entry = decode(&s, &frame).map_err(|_| corrupt(pos))?;
-                    publish(&mut s, entry);
-                    pos += 8 + n;
-                    continue;
-                }
-                pos + 8 + n == end || zero_range(file, pos, end)?
-            }
-        };
-        if !tail || policy == TailPolicy::Strict {
-            return Err(corrupt(pos));
-        }
-        return Ok(Replayed {
-            state: s,
-            valid_end: pos,
-        });
-    }
-    Ok(Replayed {
-        state: s,
-        valid_end: pos,
-    })
-}
-/// Copy the bytes after `offset` to a new quarantine file next to the journal,
-/// make that copy durable, then truncate the journal. Recovery never destroys
-/// bytes it cannot read.
-fn quarantine_tail(file: &mut File, path: &Path, offset: u64) -> io::Result<Recovery> {
-    let end = file.metadata()?.len();
-    let mut name = path.as_os_str().to_os_string();
-    name.push(format!(".torn-{offset}"));
-    let mut quarantine = PathBuf::from(name);
-    let mut n = 0u32;
-    let mut out = loop {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&quarantine)
-        {
-            Ok(f) => break f,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 1000 => {
-                n += 1;
-                let mut name = path.as_os_str().to_os_string();
-                name.push(format!(".torn-{offset}.{n}"));
-                quarantine = PathBuf::from(name);
-            }
-            Err(e) => return Err(e),
-        }
-    };
-    file.seek(SeekFrom::Start(offset))?;
-    io::copy(&mut (&*file).take(end - offset), &mut out)?;
-    out.sync_all()?;
-    drop(out);
-    sync_parent(&quarantine)?;
-    file.set_len(offset)?;
-    file.sync_all()?;
-    Ok(Recovery {
-        offset,
-        bytes: end - offset,
-        quarantine,
-    })
-}
-fn encode(b: &mut Vec<u8>, k: u128, v: &[u8]) -> io::Result<()> {
-    if v.len() > LIMIT - 20 || b.len() > LIMIT - 20 - v.len() {
-        return Err(bad());
-    }
-    b.extend(k.to_le_bytes());
-    b.extend((v.len() as u32).to_le_bytes());
-    b.extend(v);
-    Ok(())
-}
-fn keys(t: &Link, out: &mut BTreeSet<u128>) {
-    if let Some(n) = t {
-        keys(&n.left, out);
-        out.insert(n.key);
-        keys(&n.right, out);
-    }
-}
-fn changed_keys(a: &Link, b: &Link, out: &mut BTreeSet<u128>) {
-    match (a, b) {
-        (Some(x), Some(y)) if Arc::ptr_eq(x, y) => {}
-        (Some(x), Some(y)) if x.key == y.key => {
-            if x.value != y.value {
-                out.insert(x.key);
-            }
-            changed_keys(&x.left, &y.left, out);
-            changed_keys(&x.right, &y.right, out);
-        }
-        _ => {
-            keys(a, out);
-            keys(b, out);
-        }
-    }
-}
 /// Every version reachable from `id` through parent links, as a membership table.
 fn ancestors(s: &State, id: u64) -> Vec<bool> {
     let mut seen = vec![false; s.versions.len()];
@@ -911,6 +306,7 @@ impl Database {
                 file,
                 poisoned: false,
             }),
+            indexer: Mutex::new(None),
             index: RwLock::new(IndexState {
                 disk: None,
                 roots: vec![0; versions],
@@ -965,7 +361,7 @@ impl Database {
             ..
         } = &entry
         {
-            self.write_index().checkpoint(*id, parents[0], changes);
+            self.checkpoint_index(*id, parents[0], changes);
         }
         let mut s = self.write_state();
         publish(&mut s, entry);
@@ -982,11 +378,40 @@ impl Database {
         }
         Ok(roots)
     }
-    fn install_index(&self, disk: disk_index::DiskIndex, roots: Vec<u64>) {
+    fn indexer(&self) -> MutexGuard<'_, Option<disk_index::DiskIndex>> {
+        self.indexer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Extend the page index with a new version. Index I/O happens under the
+    /// writer-only `indexer` lock; readers wait only for the root to be pushed.
+    fn checkpoint_index(&self, id: u64, parent: u64, changes: &[(u128, Arc<StoredValue>)]) {
+        let mut w = self.indexer();
+        let (enabled, parent_root) = {
+            let ix = self.read_index();
+            (ix.disk.is_some(), ix.roots[parent as usize])
+        };
+        // The index is derived: losing it never loses committed data.
+        let root = match w.as_mut() {
+            Some(d) if enabled => d.checkpoint_stored(id, parent_root, changes).ok(),
+            _ => None,
+        };
+        if root.is_none() {
+            *w = None;
+        }
         let mut ix = self.write_index();
-        ix.disk = Some(disk);
+        if root.is_none() {
+            ix.disk = None;
+        }
+        ix.roots.push(root.unwrap_or(0));
+    }
+    fn install_index(&self, disk: disk_index::DiskIndex, roots: Vec<u64>) -> io::Result<()> {
+        let reader = Arc::new(disk.reader()?);
+        let mut w = self.indexer();
+        *w = Some(disk);
+        let mut ix = self.write_index();
+        ix.disk = Some(reader);
         ix.pending = None;
         ix.roots = roots;
+        Ok(())
     }
     pub fn rebuild_index_to(&self, path: impl AsRef<Path>) -> io::Result<()> {
         self.compact_index_to(&path)?;
@@ -1034,8 +459,7 @@ impl Database {
         };
         let mut disk = disk_index::DiskIndex::open(path)?;
         let roots = self.build_roots(&mut disk)?;
-        self.install_index(disk, roots);
-        Ok(())
+        self.install_index(disk, roots)
     }
     /// Check that `id` names a published version and return it as an index.
     fn version_index(&self, id: u64) -> io::Result<usize> {
@@ -1052,19 +476,17 @@ impl Database {
         i: usize,
         read: impl Fn(&disk_index::DiskIndex, u64) -> io::Result<T>,
     ) -> Option<T> {
-        {
+        let (d, root) = {
             let ix = self.read_index();
-            let d = ix.disk.as_ref()?;
-            if let Ok(v) = read(d, ix.roots[i]) {
-                return Some(v);
-            }
-        }
-        let mut ix = self.write_index();
-        let d = ix.disk.as_ref()?;
-        if let Ok(v) = read(d, ix.roots[i]) {
+            (ix.disk.clone()?, ix.roots[i])
+        };
+        if let Ok(v) = read(&d, root).or_else(|_| read(&d, root)) {
             return Some(v);
         }
-        ix.disk = None;
+        let mut ix = self.write_index();
+        if ix.disk.as_ref().is_some_and(|x| Arc::ptr_eq(x, &d)) {
+            ix.disk = None;
+        }
         None
     }
     /// Query valid time at an immutable transaction version, using the disk index
@@ -1082,11 +504,15 @@ impl Database {
             self.ensure_index()?;
         }
         let i = self.version_index(id)?;
-        let ix = self.read_index();
-        ix.disk
-            .as_ref()
-            .ok_or_else(|| io::Error::other("index not enabled"))?
-            .get_ns(ix.roots[i], key as u128)
+        let (d, root) = {
+            let ix = self.read_index();
+            let d = ix
+                .disk
+                .clone()
+                .ok_or_else(|| io::Error::other("index not enabled"))?;
+            (d, ix.roots[i])
+        };
+        d.get_ns(root, key as u128)
     }
     pub fn index_enabled(&self) -> bool {
         self.read_index().disk.is_some()
@@ -1331,8 +757,7 @@ impl Database {
         let _history = self.quiesce();
         let mut disk = disk_index::DiskIndex::open(path)?;
         let roots = self.build_roots(&mut disk)?;
-        self.install_index(disk, roots);
-        Ok(())
+        self.install_index(disk, roots)
     }
     pub fn select_index(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = std::fs::canonicalize(path)?;
@@ -1343,8 +768,7 @@ impl Database {
         let mut frame = vec![3];
         frame.extend(name.as_bytes());
         self.submit(&mut j, &frame)?;
-        self.install_index(disk, roots);
-        Ok(())
+        self.install_index(disk, roots)
     }
     pub fn snapshot(&self, id: u64) -> Option<Snapshot> {
         self.read_state()
@@ -2262,5 +1686,48 @@ mod bulk_avl_tests {
             validate(&tree, &mut keys);
             assert!(keys.into_iter().eq(known.iter().copied()));
         }
+    }
+}
+
+#[cfg(test)]
+mod write_failure_tests {
+    use super::*;
+    #[test]
+    fn failed_write_poisons_the_writer_and_publishes_nothing() -> io::Result<()> {
+        let p = std::env::temp_dir().join(format!(
+            "chronos-write-failure-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Database::open(&p)?;
+        let mut t = db.begin();
+        t.put(1, b"durable".to_vec());
+        db.commit(t)?;
+        let durable = std::fs::read(&p)?;
+        // Inject a write failure: swap in a read-only handle to the same file.
+        db.journal.lock().unwrap().file = File::open(&p)?;
+        let mut t = db.begin();
+        t.put(2, b"lost".to_vec());
+        assert!(db.commit(t).is_err());
+        // Nothing was published and every later mutation is refused.
+        assert_eq!(db.latest_id(), 1);
+        assert!(db.current().get(2).is_none());
+        let mut t = db.begin();
+        t.put(3, b"refused".to_vec());
+        assert!(db.commit(t).is_err());
+        assert!(db.create_branch("b", 1).is_err());
+        assert!(db.verify_replay().is_err());
+        // Reads keep working, and the file holds exactly the durable prefix.
+        assert_eq!(db.current().get(1).unwrap().as_ref(), b"durable");
+        drop(db);
+        assert_eq!(std::fs::read(&p)?, durable);
+        let db = Database::open(&p)?;
+        assert!(db.recovery().is_none());
+        assert_eq!(db.latest_id(), 1);
+        drop(db);
+        std::fs::remove_file(p)
     }
 }

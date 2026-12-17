@@ -107,18 +107,22 @@ fn torn_final_frame_contents_are_recovered() -> io::Result<()> {
 }
 
 #[test]
-fn garbage_after_valid_frames_is_corruption() -> io::Result<()> {
+fn stale_data_after_the_last_frame_is_quarantined() -> io::Result<()> {
     let dir = Dir::new("garbage");
     let path = dir.0.join("db");
-    three_commits(&path)?;
-    // A length field that is too large and is followed by non-zero bytes is not
-    // a recognisable torn write, so the journal must not be truncated.
+    let len = three_commits(&path)?;
+    // Some filesystems expose stale block contents after an interrupted append.
     let mut f = fs::OpenOptions::new().append(true).open(&path)?;
     f.write_all(&[0xff; 64])?;
     drop(f);
     let before = fs::read(&path)?;
-    assert!(matches!(Database::open(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+    assert!(Database::open_strict(&path).is_err());
     assert_eq!(fs::read(&path)?, before);
+    let db = Database::open(&path)?;
+    assert_intact(&db);
+    let r = db.recovery().unwrap();
+    assert_eq!((r.offset, r.bytes), (len, 64));
+    assert_eq!(fs::read(&r.quarantine)?, vec![0xff; 64]);
     Ok(())
 }
 
@@ -205,6 +209,89 @@ fn readers_do_not_wait_for_commit_fsync() -> io::Result<()> {
     assert!(
         p99 < Duration::from_millis(5),
         "p99 snapshot latency {p99:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn mid_journal_length_corruption_is_never_mistaken_for_a_torn_tail() -> io::Result<()> {
+    let dir = Dir::new("midlen");
+    let path = dir.0.join("db");
+    three_commits(&path)?;
+    let original = fs::read(&path)?;
+    // Corrupt the first frame's length so it points past the end of the file.
+    // Without a forward scan this looks exactly like an interrupted append.
+    for n in [original.len() as u32, 1 << 20, 64 << 20] {
+        let mut bytes = original.clone();
+        bytes[8..12].copy_from_slice(&n.to_le_bytes());
+        fs::write(&path, &bytes)?;
+        assert!(
+            matches!(Database::open(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData),
+            "length {n} must be reported as corruption"
+        );
+        assert_eq!(fs::read(&path)?, bytes, "nothing may be truncated");
+    }
+    // Corrupting the second of three frames is caught the same way.
+    let second = 8 + 8 + u32::from_le_bytes(original[8..12].try_into().unwrap()) as usize;
+    let mut bytes = original.clone();
+    bytes[second..second + 4].copy_from_slice(&(1u32 << 20).to_le_bytes());
+    fs::write(&path, &bytes)?;
+    assert!(Database::open(&path).is_err());
+    assert_eq!(fs::read(&path)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn indexed_reads_are_correct_and_unblocked_during_checkpoints() -> io::Result<()> {
+    let dir = Dir::new("indexed-readers");
+    let db = Arc::new(Database::open_indexed(
+        dir.0.join("db"),
+        dir.0.join("pages"),
+    )?);
+    let mut t = db.begin();
+    for k in 0..256u64 {
+        t.put(k, k.to_le_bytes().repeat(64));
+    }
+    db.commit(t)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (db, stop) = (db.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let mut t = db.begin();
+                // Large values force multi-page index writes and fsyncs.
+                t.put(1_000_000 + i, vec![(i % 251) as u8; 20_000]);
+                db.commit(t).unwrap();
+                i += 1;
+            }
+            i
+        })
+    };
+    let mut samples = Vec::new();
+    for round in 0..3000u64 {
+        let id = db.latest_id();
+        let k = round % 256;
+        let start = Instant::now();
+        let v = db.read_at(id, k)?;
+        samples.push(start.elapsed());
+        assert_eq!(v, Some(k.to_le_bytes().repeat(64)));
+        if id > 1 {
+            let newest = db
+                .read_at(id, 1_000_000 + id - 2)?
+                .expect("committed value");
+            assert_eq!(newest, vec![((id - 2) % 251) as u8; 20_000]);
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let commits = writer.join().unwrap();
+    assert!(db.index_enabled(), "index stayed healthy");
+    assert!(commits > 10, "writer made progress: {commits}");
+    samples.sort();
+    let p99 = samples[samples.len() * 99 / 100];
+    assert!(
+        p99 < Duration::from_millis(5),
+        "p99 indexed read latency {p99:?}"
     );
     Ok(())
 }

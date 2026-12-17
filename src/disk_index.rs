@@ -158,13 +158,17 @@ impl SlotPage {
     }
 }
 const SLOT_CACHE_SIZE: usize = 1024;
+/// Decoded slot pages, tagged with their page id.
+type SlotCache = std::sync::RwLock<Vec<Option<(u64, SlotPage)>>>;
 pub struct DiskIndex {
-    slots: std::sync::RwLock<Vec<Option<(u64, SlotPage)>>>,
+    /// Decoded slot pages by page id. Pages are immutable, so the cache is
+    /// shared with read handles.
+    slots: Arc<SlotCache>,
     staged: Vec<Node>,
     staging: bool,
     small: Vec<Vec<u8>>,
     small_ids: Vec<u64>,
-    cache: std::sync::Mutex<ClockCache>,
+    cache: Arc<std::sync::Mutex<ClockCache>>,
     pages: Pages,
     recovery_pending: bool,
     checkpoints: std::collections::BTreeMap<(u64, u64), Vec<u64>>,
@@ -175,15 +179,32 @@ impl DiskIndex {
         let recovery_pending = pages.count() != 0;
         let checkpoints = Default::default();
         Ok(Self {
-            slots: std::sync::RwLock::new((0..SLOT_CACHE_SIZE).map(|_| None).collect()),
+            slots: Arc::new(std::sync::RwLock::new(
+                (0..SLOT_CACHE_SIZE).map(|_| None).collect(),
+            )),
             staged: Vec::new(),
             staging: false,
             small: Vec::new(),
             small_ids: Vec::new(),
-            cache: std::sync::Mutex::new(ClockCache::new(4096)),
+            cache: Arc::new(std::sync::Mutex::new(ClockCache::new(4096))),
             pages,
             recovery_pending,
             checkpoints,
+        })
+    }
+    /// A read-only view for concurrent readers. It sees every page written
+    /// before a root is published, shares the node cache, and never stages.
+    pub(crate) fn reader(&self) -> io::Result<Self> {
+        Ok(Self {
+            slots: self.slots.clone(),
+            staged: Vec::new(),
+            staging: false,
+            small: Vec::new(),
+            small_ids: Vec::new(),
+            cache: self.cache.clone(),
+            pages: self.pages.reader()?,
+            recovery_pending: false,
+            checkpoints: Default::default(),
         })
     }
     fn discover_checkpoints(&mut self) -> io::Result<()> {
