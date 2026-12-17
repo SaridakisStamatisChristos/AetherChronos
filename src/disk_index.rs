@@ -34,9 +34,48 @@ impl Node {
  fn entries(&self)->&[(u128,u64)]{match self{Self::Leaf(v)|Self::Internal(v)=>v}}
  fn max(&self)->io::Result<u128>{self.entries().last().map(|x|x.0).ok_or_else(bad)}
 }
-pub struct DiskIndex{staged:Vec<Node>,staging:bool,small:Vec<Vec<u8>>,small_ids:Vec<u64>,cache:std::sync::Mutex<ClockCache>,pages:Pages,recovery_pending:bool,checkpoints:std::collections::BTreeMap<(u64,u64),Vec<u64>>}
+// Immutable slotted pages. Validate the entire directory once on admission,
+// then use its offsets directly. Direct mapping bounds the cache to 4 MiB.
+struct SlotPage {
+    bytes: Vec<u8>,
+    count: usize,
+}
+
+impl SlotPage {
+    fn parse(bytes: Vec<u8>) -> io::Result<Self> {
+        if bytes.len() < 2 { return Err(bad()); }
+        let count = u16::from_le_bytes([bytes[0],bytes[1]]) as usize;
+        let mut end = 2 + 4*count;
+        if count == 0 || count > 255 || end > bytes.len() { return Err(bad()); }
+        let page = Self { bytes, count };
+        for i in 0..count {
+            let (start,len) = page.entry(i);
+            if start != end || !(8..=SMALL).contains(&len) { return Err(bad()); }
+            end += len;
+        }
+        if end != page.bytes.len() { return Err(bad()); }
+        Ok(page)
+    }
+
+    fn entry(&self, slot: usize) -> (usize,usize) {
+        let i = 2 + 4*slot;
+        let b = &self.bytes[i..i+4];
+        (u16::from_le_bytes([b[0],b[1]]) as usize,
+         u16::from_le_bytes([b[2],b[3]]) as usize)
+    }
+
+    fn value(&self, slot: usize) -> io::Result<Vec<u8>> {
+        if slot >= self.count { return Err(bad()); }
+        let (start,len) = self.entry(slot);
+        Ok(self.bytes[start..start+len].to_vec())
+    }
+}
+const SLOT_CACHE_SIZE: usize = 1024;
+pub struct DiskIndex{
+    slots: std::sync::RwLock<Vec<Option<(u64,SlotPage)>>>,
+staged:Vec<Node>,staging:bool,small:Vec<Vec<u8>>,small_ids:Vec<u64>,cache:std::sync::Mutex<ClockCache>,pages:Pages,recovery_pending:bool,checkpoints:std::collections::BTreeMap<(u64,u64),Vec<u64>>}
 impl DiskIndex{
-pub fn open(path:impl AsRef<std::path::Path>)->io::Result<Self>{let pages=Pages::open(path)?;let recovery_pending=pages.count()!=0;let checkpoints=Default::default();Ok(Self{staged:Vec::new(),staging:false,small:Vec::new(),small_ids:Vec::new(),cache:std::sync::Mutex::new(ClockCache::new(4096)),pages,recovery_pending,checkpoints})}
+pub fn open(path:impl AsRef<std::path::Path>)->io::Result<Self>{let pages=Pages::open(path)?;let recovery_pending=pages.count()!=0;let checkpoints=Default::default();Ok(Self{slots:std::sync::RwLock::new((0..SLOT_CACHE_SIZE).map(|_|None).collect()),staged:Vec::new(),staging:false,small:Vec::new(),small_ids:Vec::new(),cache:std::sync::Mutex::new(ClockCache::new(4096)),pages,recovery_pending,checkpoints})}
 fn discover_checkpoints(&mut self)->io::Result<()> {if !self.recovery_pending{return Ok(())}for id in 1..=self.pages.count(){match self.pages.kind_hint(id)? {
     11 => {
         if let Ok((11, b)) = self.pages.read(id) {
@@ -143,7 +182,19 @@ pub fn range(&self,root:u64,lo:u64,hi:u64)->io::Result<Vec<(u64,Vec<u8>)>>{
 pub fn put(&mut self,root:u64,k:u64,value:&[u8])->io::Result<u64>{self.put_batch(root, std::iter::once((k,value)))}
 pub fn put_batch<'a>(&mut self,mut root:u64,entries:impl IntoIterator<Item=(u64,&'a [u8])>)->io::Result<u64>{root=self.stage_batch(root,entries.into_iter().map(|(k,v)|(k as u128,v)))?;self.pages.flush()?;Ok(root)}
 fn materialize(&mut self,id:u64)->io::Result<u64>{if id&STAGED==0{return Ok(id)}let mut n=self.node(id)?;match &mut n{Node::Internal(v)=>{for(_,p)in v{*p=self.materialize(*p)?;}},Node::Leaf(v)=>{for(_,p)in v{if *p&STAGED!=0{*p=*self.small_ids.get((*p&!STAGED) as usize).ok_or_else(bad)?;}}}}self.save(n)}
-fn stage_batch<'a>(&mut self,mut root:u64,entries:impl IntoIterator<Item=(u128,&'a [u8])>)->io::Result<u64>{let entries:std::collections::BTreeMap<_,_>=entries.into_iter().collect();self.staging=true;let result=(||{for(k,v)in entries{root=self.put_buffered(root,k,v)?;}Ok(root)})();self.staging=false;let result=result.and_then(|id|{self.flush_small()?;self.materialize(id)});self.staged.clear();self.small.clear();self.small_ids.clear();result}
+fn stage_small(&mut self, value: &[u8]) -> u64 {
+    if let Some(p) = compact(value) { return p; }
+    let id = STAGED | self.small.len() as u64;
+    self.small.push(value.to_vec());
+    id
+}
+fn stage_batch<'a>(&mut self,mut root:u64,entries:impl IntoIterator<Item=(u128,&'a [u8])>)->io::Result<u64>{let entries:std::collections::BTreeMap<_,_>=entries.into_iter().collect();self.staging=true;let result=(||{
+ if !entries.is_empty() && entries.values().all(|v| v.len() <= SMALL)
+     && (root == 0 || self.shared_node(root)?.max()? < *entries.first_key_value().unwrap().0) {
+     let rows: Vec<_> = entries.into_iter().map(|(k,v)| (k,self.stage_small(v))).collect();
+     return self.stage_compact(root, &rows);
+ }
+ for(k,v)in entries{root=self.put_buffered(root,k,v)?;}Ok(root)})();self.staging=false;let result=result.and_then(|id|{self.flush_small()?;self.materialize(id)});self.staged.clear();self.small.clear();self.small_ids.clear();result}
 // Value descriptors reference immutable older pages. A prefix extension
 // writes only the suffix and a descriptor, never another copy of the prefix.
 fn value_id(&self,mut root:u64,k:u128)->io::Result<u64>{while root!=0{let shared;
@@ -157,7 +208,21 @@ fn value_id(&self,mut root:u64,k:u128)->io::Result<u64>{while root!=0{let shared
 fn flush_small(&mut self)->io::Result<()> {let mut i=0;while i<self.small.len(){let start=i;let mut size=2;while i<self.small.len()&&i-start<255&&size+4+self.small[i].len()<=PAYLOAD{size+=4+self.small[i].len();i+=1;}let count=i-start;if count==0{return Err(bad())}let mut b=vec![0;2+4*count];b[..2].copy_from_slice(&(count as u16).to_le_bytes());for (j,v) in self.small[start..i].iter().enumerate(){let off=b.len();b[2+4*j..4+4*j].copy_from_slice(&(off as u16).to_le_bytes());b[4+4*j..6+4*j].copy_from_slice(&(v.len() as u16).to_le_bytes());b.extend(v);}let page=self.pages.append_buffered(9,&b)?;if page>=SLOT>>8{return Err(bad())}for j in 0..count{self.small_ids.push(SLOT|(page<<8)|j as u64);}}Ok(())}
 fn store_chunks(&mut self,value:&[u8])->io::Result<u64>{let mut next=0;for chunk in value.rchunks(PAYLOAD-8){let mut b=u64::to_le_bytes(next).to_vec();b.extend(chunk);next=self.pages.append_buffered(4,&b)?;}if next==0{next=self.pages.append_buffered(4,&0u64.to_le_bytes())?;}Ok(next)}
 fn load_value(&self,id:u64)->io::Result<Vec<u8>>{
- if id&STAGED!=0{return self.small.get((id&!STAGED) as usize).cloned().ok_or_else(bad)}if id&INLINE!=0{return inline_bytes(id)}if id&(SLOT|WORD)==WORD{return Ok((id ^ WORD).to_le_bytes().to_vec())}if id&SLOT!=0{let page=(id&!SLOT)>>8;let slot=(id&255) as usize;let(t,b)=self.pages.read(page)?;if t!=9||b.len()<2{return Err(bad())}let n=u16::from_le_bytes(b[..2].try_into().unwrap()) as usize;if n==0||n>255||slot>=n||2+4*n>b.len(){return Err(bad())}let mut end=2+4*n;let mut result=None;for j in 0..n{let off=u16::from_le_bytes(b[2+4*j..4+4*j].try_into().unwrap()) as usize;let len=u16::from_le_bytes(b[4+4*j..6+4*j].try_into().unwrap()) as usize;if off!=end||len<8||len>SMALL||off+len>b.len(){return Err(bad())}end=off+len;if j==slot{result=Some(b[off..end].to_vec());}}if end!=b.len(){return Err(bad())}return result.ok_or_else(bad)}if id==0{return Err(bad())}let (kind,first)=self.pages.read(id)?;if kind==4&&first.len()>=8&&num(&first,0)==0{return Ok(first[8..].to_vec())}
+ if id&STAGED!=0{return self.small.get((id&!STAGED) as usize).cloned().ok_or_else(bad)}if id&INLINE!=0{return inline_bytes(id)}if id&(SLOT|WORD)==WORD{return Ok((id ^ WORD).to_le_bytes().to_vec())}if id & SLOT != 0 {
+    let page = (id & !SLOT) >> 8;
+    let slot = (id & 255) as usize;
+    let bucket = page as usize % SLOT_CACHE_SIZE;
+    if let Some((cached, data)) = &self.slots.read().unwrap()[bucket] {
+        if *cached == page { return data.value(slot); }
+    }
+    let (kind, bytes) = self.pages.read(page)?;
+    if kind != 9 { return Err(bad()); }
+    let data = SlotPage::parse(bytes)?;
+    let value = data.value(slot)?;
+    self.slots.write().unwrap()[bucket] = Some((page,data));
+    return Ok(value);
+ }
+ if id==0{return Err(bad())}let (kind,first)=self.pages.read(id)?;if kind==4&&first.len()>=8&&num(&first,0)==0{return Ok(first[8..].to_vec())}
 
  // Validate the reachable DAG once before expanding it. Checked lengths prevent
  // tiny malicious descriptor graphs from triggering exponential materialization.
@@ -216,7 +281,16 @@ fn matches_stage(&self, expected: u64, actual: u64) -> io::Result<bool> {
     let node = self.staged.get((expected & !STAGED) as usize).ok_or_else(bad)?;
     let loaded = self.shared_node(actual)?;
     match (node, loaded.as_ref()) {
-        (Node::Leaf(a), Node::Leaf(b)) => Ok(a == b),
+        (Node::Leaf(a), Node::Leaf(b)) if a.len() == b.len() => {
+            if a == b { return Ok(true); }
+            for (&(ka, pa), &(kb, pb)) in a.iter().zip(b) {
+                if ka != kb { return Ok(false); }
+                if pa != pb && (pa & STAGED == 0 || self.load_value(pa)? != self.load_value(pb)?) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
         (Node::Internal(a), Node::Internal(b)) if a.len() == b.len() => {
             for (&(ka, pa), &(kb, pb)) in a.iter().zip(b) {
                 if ka != kb || !self.matches_stage(pa, pb)? { return Ok(false); }
@@ -233,8 +307,13 @@ fn packed_root(&mut self, version: u64, parent: u64, staged: u64) -> io::Result<
     let Node::Internal(mut root) = self.node(staged)? else { return Ok(None) };
     if root.last().ok_or_else(bad)?.0 > u64::MAX as u128 { return Ok(None); }
     let Some(i) = root.iter().rposition(|x| x.1 & STAGED != 0) else { return Ok(None) };
-    let Node::Leaf(leaf) = self.node(root[i].1)? else { return Ok(None) };
+    let Node::Leaf(mut leaf) = self.node(root[i].1)? else { return Ok(None) };
     if 20 + 16 * (root.len() + leaf.len()) > PAYLOAD { return Ok(None); }
+    for (_, p) in &mut leaf {
+        if *p & STAGED != 0 {
+            *p = *self.small_ids.get((*p & !STAGED) as usize).ok_or_else(bad)?;
+        }
+    }
     for (j, (_, p)) in root.iter_mut().enumerate() {
         if i != j { *p = self.materialize(*p)?; }
     }
@@ -269,6 +348,7 @@ fn compact_checkpoint(&mut self, version: u64, parent: u64, rows: &[(u128,u64)])
                 if self.matches_delta(parent, root, &entries).unwrap_or(false) { return Ok(root); }
             }
         }
+        self.flush_small()?;
         let root = if let Some(id) = self.packed_root(version, parent, staged)? { id }
         else {
             let id = self.materialize(staged)?;
@@ -288,12 +368,12 @@ fn compact_checkpoint(&mut self, version: u64, parent: u64, rows: &[(u128,u64)])
 // Journal replay may use an authenticated parent value and its exact suffix.
 pub(crate) fn checkpoint_stored(&mut self,version:u64,parent:u64,entries:&[(u128,Arc<crate::StoredValue>)])->io::Result<u64>{
  self.discover_checkpoints()?;
- if !entries.is_empty() {
-     let rows: Option<Vec<_>> = entries.iter().map(|(k, v)| {
-         if v.prefix.is_some() { return None; }
-         compact(&v.suffix).map(|p| (*k, p))
-     }).collect();
-     if let Some(rows) = rows { return self.compact_checkpoint(version, parent, &rows); }
+ if !entries.is_empty() && entries.iter().all(|(_,v)| v.prefix.is_none() && v.suffix.len() <= SMALL) {
+     let rows: Vec<_> = entries.iter().map(|(k,v)| (*k, self.stage_small(&v.suffix))).collect();
+     let result = self.compact_checkpoint(version, parent, &rows);
+     self.small.clear();
+     self.small_ids.clear();
+     return result;
  }
  if self.checkpoints.contains_key(&(version,parent)){let full:Vec<_>=entries.iter().map(|(k,v)|(*k,v.bytes())).collect();return self.checkpoint(version,parent,full.iter().map(|(k,v)|(*k,v.as_ref())))}
  let mut root=parent;self.staging=true;
@@ -463,6 +543,46 @@ mod packed_checkpoint_tests {
         assert_eq!(d.get(fourth, 500)?, Some(vec![255; 8]));
         assert_eq!(d.range(fourth, 0, 999)?.len(), 1000);
         drop(d);
+        std::fs::remove_file(path)
+    }
+}
+
+#[cfg(test)]
+mod slot_cache_tests {
+    use super::*;
+    #[test]
+    fn reject_invalid_directory_before_serving_first_slot() {
+        let mut bytes = vec![2,0,10,0,8,0,18,0,8,0];
+        bytes.extend([42;16]);
+        let page = SlotPage::parse(bytes.clone()).unwrap();
+        assert_eq!(page.value(1).unwrap(), vec![42;8]);
+        assert!(page.value(2).is_err());
+        bytes[6] = 17;
+        assert!(SlotPage::parse(bytes).is_err());
+    }
+
+    #[test]
+    fn mixed_width_checkpoints_reuse_pages_and_validate_changes() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!("chronos-slotted-history-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut size = None;
+        for _ in 0..2 {
+            let mut d = DiskIndex::open(&path)?;
+            let rows: Vec<_> = (0..640u128).map(|k| {
+                let v = vec![k as u8; [1,8,17,128][k as usize % 4]];
+                (k, crate::StoredValue::full(v.into()))
+            }).collect();
+            let root = d.checkpoint_stored(1,0,&rows)?;
+            let change = [(3,crate::StoredValue::full(vec![9;64].into()))];
+            let next = d.checkpoint_stored(2,root,&change)?;
+            for (k,v) in &rows {
+                assert_eq!(d.get_ns(root,*k)?.unwrap().as_slice(), v.suffix.as_ref());
+            }
+            assert_eq!(d.get_ns(next,3)?, Some(vec![9;64]));
+            assert_eq!(d.get_ns(root,3)?, Some(vec![3;128]));
+            assert_eq!(*size.get_or_insert(d.pages.count()), d.pages.count());
+        }
         std::fs::remove_file(path)
     }
 }
