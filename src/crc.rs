@@ -29,9 +29,9 @@ pub(crate) static CRC_TABLES: [[u32; 256]; 8] = crc_tables();
 pub(crate) fn crc(b: &[u8]) -> u32 {
     let t = &CRC_TABLES;
     let mut c = !0u32;
-    let mut chunks = b.chunks_exact(8);
-    for x in &mut chunks {
-        let a = c ^ u32::from_le_bytes(x[..4].try_into().unwrap());
+    let (chunks, remainder) = b.as_chunks::<8>();
+    for x in chunks {
+        let a = c ^ u32::from_le_bytes([x[0], x[1], x[2], x[3]]);
         c = t[7][(a & 255) as usize]
             ^ t[6][((a >> 8) & 255) as usize]
             ^ t[5][((a >> 16) & 255) as usize]
@@ -41,7 +41,7 @@ pub(crate) fn crc(b: &[u8]) -> u32 {
             ^ t[1][x[6] as usize]
             ^ t[0][x[7] as usize];
     }
-    for &v in chunks.remainder() {
+    for &v in remainder {
         c = (c >> 8) ^ t[0][((c ^ v as u32) & 255) as usize];
     }
     !c

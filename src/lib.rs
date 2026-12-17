@@ -1706,7 +1706,9 @@ mod write_failure_tests {
         let mut t = db.begin();
         t.put(1, b"durable".to_vec());
         db.commit(t)?;
-        let durable = std::fs::read(&p)?;
+        // Windows locks are mandatory, so read the journal through the database.
+        let mut durable = Vec::new();
+        db.backup_journal(&mut durable)?;
         // Inject a write failure: swap in a read-only handle to the same file.
         db.journal.lock().unwrap().file = File::open(&p)?;
         let mut t = db.begin();
