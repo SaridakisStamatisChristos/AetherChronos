@@ -9,7 +9,7 @@ pub struct CacheStats{pub hits:u64,pub misses:u64,pub evictions:u64}
 struct ClockCache{slots:Vec<Option<(u64,Arc<Node>,bool)>>,map:std::collections::BTreeMap<u64,usize>,hand:usize,stats:CacheStats}
 impl ClockCache{
  fn new(cap:usize)->Self{Self{slots:vec![None;cap],map:Default::default(),hand:0,stats:Default::default()}}
- fn get(&self,id:u64)->Option<Arc<Node>>{if let Some(&i)=self.map.get(&id){if let Some((_,n,used))=&mut self.slots[i]{*used=true;self.stats.hits+=1;return Some(n.clone())}}self.stats.misses+=1;None}
+ fn get(&mut self,id:u64)->Option<Arc<Node>>{if let Some(&i)=self.map.get(&id){if let Some((_,n,used))=&mut self.slots[i]{*used=true;self.stats.hits+=1;return Some(n.clone())}}self.stats.misses+=1;None}
  fn insert(&mut self,id:u64,n:Arc<Node>){if self.map.contains_key(&id){return}loop{let i=self.hand;self.hand=(i+1)%self.slots.len();match &mut self.slots[i]{Some((_,_,used)) if *used=>{*used=false;continue},_=>{}}if let Some((old,_,_))=self.slots[i].take(){self.map.remove(&old);self.stats.evictions+=1;}self.slots[i]=Some((id,n,true));self.map.insert(id,i);break}}
 }
 
@@ -27,7 +27,7 @@ impl Node {
 }
 pub struct DiskIndex{staged:Vec<Node>,staging:bool,small:Vec<Vec<u8>>,small_ids:Vec<u64>,cache:std::sync::Mutex<ClockCache>,pages:Pages,checkpoints:std::collections::BTreeMap<(u64,u64),Vec<u64>>}
 impl DiskIndex{
-pub fn open(path:impl AsRef<std::path::Path>)->io::Result<Self>{let mut pages=Pages::open(path)?;let mut checkpoints=std::collections::BTreeMap::<(u64,u64),Vec<u64>>::new();for id in 1..=pages.count(){if let Ok((5,b))=pages.read(id){if b.len()==24{let root=num(&b,16);if root<id{checkpoints.entry((num(&b,0),num(&b,8))).or_default().push(root);}}}}Ok(Self{staged:Vec::new(),staging:false,small:Vec::new(),small_ids:Vec::new(),cache:ClockCache::new(4096),pages,checkpoints})}
+pub fn open(path:impl AsRef<std::path::Path>)->io::Result<Self>{let mut pages=Pages::open(path)?;let mut checkpoints=std::collections::BTreeMap::<(u64,u64),Vec<u64>>::new();for id in 1..=pages.count(){if let Ok((5,b))=pages.read(id){if b.len()==24{let root=num(&b,16);if root<id{checkpoints.entry((num(&b,0),num(&b,8))).or_default().push(root);}}}}Ok(Self{staged:Vec::new(),staging:false,small:Vec::new(),small_ids:Vec::new(),cache:std::sync::Mutex::new(ClockCache::new(4096)),pages,checkpoints})}
 pub fn cache_stats(&self)->CacheStats{self.cache.lock().unwrap().stats}
 fn node(&self,id:u64)->io::Result<Node>{
  if id&STAGED!=0{return self.staged.get((id&!STAGED) as usize).cloned().ok_or_else(bad)}
