@@ -158,6 +158,8 @@ impl SlotPage {
     }
 }
 const SLOT_CACHE_SIZE: usize = 1024;
+/// Unsynced page bytes after which a deferred index syncs anyway.
+const DEFERRED_SYNC_BYTES: u64 = 64 << 20;
 /// Decoded slot pages, tagged with their page id.
 type SlotCache = std::sync::RwLock<Vec<Option<(u64, SlotPage)>>>;
 pub struct DiskIndex {
@@ -171,6 +173,10 @@ pub struct DiskIndex {
     cache: Arc<std::sync::Mutex<ClockCache>>,
     pages: Pages,
     recovery_pending: bool,
+    /// When set, checkpoints are written but not synced; see `defer_sync`.
+    deferred: bool,
+    /// When set, checkpoint pages stay buffered until `release`.
+    held: bool,
     checkpoints: std::collections::BTreeMap<(u64, u64), Vec<u64>>,
 }
 impl DiskIndex {
@@ -189,6 +195,8 @@ impl DiskIndex {
             cache: Arc::new(std::sync::Mutex::new(ClockCache::new(4096))),
             pages,
             recovery_pending,
+            deferred: false,
+            held: false,
             checkpoints,
         })
     }
@@ -204,8 +212,44 @@ impl DiskIndex {
             cache: self.cache.clone(),
             pages: self.pages.reader()?,
             recovery_pending: false,
+            deferred: false,
+            held: false,
             checkpoints: Default::default(),
         })
+    }
+    /// Write checkpoints without syncing them, for an index derived from an
+    /// authoritative journal: a crash can only lose checkpoints, which replay
+    /// rebuilds, and pages are checksummed and self-identifying, so a lost or
+    /// torn page is detected rather than read. Pages are still synced every
+    /// `DEFERRED_SYNC_BYTES` to bound rebuild work, and on `sync`.
+    pub(crate) fn defer_sync(&mut self) {
+        self.deferred = true;
+    }
+    /// Make every written page durable.
+    pub(crate) fn sync(&mut self) -> io::Result<()> {
+        self.pages.flush()
+    }
+    /// Buffer the pages of the following checkpoints instead of writing each
+    /// one out, so a batch of versions costs one write. Their roots must not be
+    /// handed to readers before `release`.
+    pub(crate) fn hold(&mut self) {
+        self.held = true;
+    }
+    /// Write out everything buffered since `hold`.
+    pub(crate) fn release(&mut self) -> io::Result<()> {
+        self.held = false;
+        self.finish()
+    }
+    /// End a checkpoint: write its pages, and sync them unless deferred.
+    fn finish(&mut self) -> io::Result<()> {
+        if self.held {
+            return Ok(());
+        }
+        if self.deferred && self.pages.unsynced_bytes() < DEFERRED_SYNC_BYTES {
+            self.pages.write_out()
+        } else {
+            self.pages.flush()
+        }
     }
     fn discover_checkpoints(&mut self) -> io::Result<()> {
         if !self.recovery_pending {
@@ -443,7 +487,7 @@ impl DiskIndex {
             b.extend(n.to_le_bytes());
         }
         self.pages.append_buffered(5, &b)?;
-        self.pages.flush()?;
+        self.finish()?;
         self.checkpoints
             .entry((version, parent))
             .or_default()
@@ -1022,7 +1066,7 @@ impl DiskIndex {
                 self.pages.append_buffered(5, &b)?;
                 id
             };
-            self.pages.flush()?;
+            self.finish()?;
             self.checkpoints
                 .entry((version, parent))
                 .or_default()
@@ -1101,7 +1145,7 @@ impl DiskIndex {
             b.extend(n.to_le_bytes());
         }
         self.pages.append_buffered(5, &b)?;
-        self.pages.flush()?;
+        self.finish()?;
         self.checkpoints
             .entry((version, parent))
             .or_default()

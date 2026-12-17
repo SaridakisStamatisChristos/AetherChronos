@@ -72,6 +72,8 @@ pub struct Pages {
     durable: Arc<AtomicU64>,
     /// A read handle sees only `durable` pages and never writes.
     reader: bool,
+    /// Page count at the last sync.
+    synced: u64,
 }
 impl Pages {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
@@ -109,6 +111,7 @@ impl Pages {
             poisoned: false,
             durable: Arc::new(AtomicU64::new(complete - 1)),
             reader: false,
+            synced: complete - 1,
         })
     }
     /// A handle for concurrent reads of pages already written to the file.
@@ -121,6 +124,7 @@ impl Pages {
             poisoned: true,
             durable: self.durable.clone(),
             reader: true,
+            synced: 0,
         })
     }
     fn visible(&self) -> u64 {
@@ -191,7 +195,16 @@ impl Pages {
             self.poisoned = true;
             return Err(e);
         }
+        self.synced = self.count;
         Ok(())
+    }
+    /// Write buffered pages to the file without syncing them.
+    pub(crate) fn write_out(&mut self) -> io::Result<()> {
+        self.drain_pages()
+    }
+    /// Bytes of pages written or buffered since the last sync.
+    pub(crate) fn unsynced_bytes(&self) -> u64 {
+        (self.count - self.synced) * PAGE_SIZE as u64
     }
 
     pub(crate) fn append_buffered(&mut self, kind: u8, payload: &[u8]) -> io::Result<u64> {

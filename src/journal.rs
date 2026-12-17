@@ -3,11 +3,44 @@ use super::*;
 
 /// The authoritative journal. Its mutex serialises every mutation and is held
 /// across write and fsync.
+///
+/// The file is grown ahead of use with written zeros, so a commit overwrites
+/// space that is already allocated and its sync need not also commit a new file
+/// size. Zeros after the last frame are free space, never data.
 pub(crate) struct Journal {
     pub(crate) file: File,
     pub(crate) poisoned: bool,
+    /// Offset just past the last frame: where the next frame goes.
+    pub(crate) end: u64,
+    /// Bytes of the file that exist on disk, frames and zeroed free space.
+    pub(crate) allocated: u64,
 }
+/// Smallest step by which the journal file grows.
+const GROWTH_MIN: u64 = 1 << 20;
+/// Largest step by which the journal file grows.
+const GROWTH_MAX: u64 = 64 << 20;
 impl Journal {
+    /// Make sure `need` bytes after `end` are allocated and zeroed on disk. The
+    /// new size is synced before any frame is written into it, so a crash can
+    /// only ever leave zeros there.
+    fn reserve(&mut self, need: u64) -> io::Result<()> {
+        let want = self.end + need;
+        if want <= self.allocated {
+            return Ok(());
+        }
+        let step = (self.allocated / 8).clamp(GROWTH_MIN, GROWTH_MAX);
+        let target = want.max(self.allocated + step);
+        let zeros = vec![0u8; GROWTH_MIN as usize];
+        let mut at = self.allocated;
+        while at < target {
+            let n = (target - at).min(GROWTH_MIN) as usize;
+            pages::write_at(&self.file, &zeros[..n], at)?;
+            at += n as u64;
+        }
+        self.file.sync_all()?;
+        self.allocated = target;
+        Ok(())
+    }
     /// Append one checksummed frame and make it durable. Any failure poisons the
     /// handle: the on-disk tail is then unknown and the database must be reopened.
     pub(crate) fn append(&mut self, b: &[u8]) -> io::Result<()> {
@@ -21,14 +54,15 @@ impl Journal {
         frame.extend((b.len() as u32).to_le_bytes());
         frame.extend(crc(b).to_le_bytes());
         frame.extend(b);
-        if let Err(e) = self
-            .file
-            .write_all(&frame)
-            .and_then(|_| self.file.sync_data())
-        {
+        let result = self.reserve(frame.len() as u64).and_then(|_| {
+            pages::write_at(&self.file, &frame, self.end)?;
+            self.file.sync_data()
+        });
+        if let Err(e) = result {
             self.poisoned = true;
             return Err(e);
         }
+        self.end += frame.len() as u64;
         Ok(())
     }
 }
@@ -102,7 +136,9 @@ pub(crate) fn decode(s: &State, mut b: &[u8]) -> io::Result<Entry> {
             from: parent,
         });
     }
-    if tag != 0 && tag != 2 && tag != 4 {
+    // 0: commit (legacy), 2: merge, 4: commit with suffix records (0.1.0),
+    // 5: compact commit with delta-coded keys and variable-length sizes.
+    if tag != 0 && tag != 2 && tag != 4 && tag != 5 {
         return Err(bad());
     }
     if s.branches.get(&branch) != Some(&parent) {
@@ -118,14 +154,35 @@ pub(crate) fn decode(s: &State, mut b: &[u8]) -> io::Result<Entry> {
     }
     let root = &base.root;
     let mut changes = Vec::new();
+    let mut previous: Option<u128> = None;
     while !b.is_empty() {
-        let k = u128::from_le_bytes(take(&mut b, 16)?.try_into().unwrap());
-        if k >> 64 > 2 {
+        let (k, n, is_suffix) = if tag == 5 {
+            // Keys are strictly ascending: the first is stored whole, each
+            // later one as a non-zero difference from its predecessor.
+            let delta = varint(&mut b)?;
+            let k = match previous {
+                None => delta,
+                Some(_) if delta == 0 => return Err(bad()),
+                Some(p) => p.checked_add(delta).ok_or_else(bad)?,
+            };
+            previous = Some(k);
+            let size = varint(&mut b)?;
+            let n = usize::try_from(size >> 1).map_err(|_| bad())?;
+            (k, n, size & 1 == 1)
+        } else {
+            let k = u128::from_le_bytes(take(&mut b, 16)?.try_into().unwrap());
+            let n = u32::from_le_bytes(take(&mut b, 4)?.try_into().unwrap()) as usize;
+            if tag == 4 && n & 0x8000_0000 != 0 {
+                (k, n & 0x7fff_ffff, true)
+            } else {
+                (k, n, false)
+            }
+        };
+        if k >> 64 > 2 || n > LIMIT {
             return Err(bad());
         }
-        let n = u32::from_le_bytes(take(&mut b, 4)?.try_into().unwrap()) as usize;
-        let value: Arc<StoredValue> = if tag == 4 && n & 0x8000_0000 != 0 {
-            let suffix = take(&mut b, n & 0x7fff_ffff)?;
+        let value: Arc<StoredValue> = if is_suffix {
+            let suffix = take(&mut b, n)?;
             if suffix.is_empty() {
                 return Err(bad());
             }
@@ -211,6 +268,9 @@ pub(crate) struct Replayed {
     pub(crate) state: State,
     /// Offset of the first byte that is not part of a valid frame.
     pub(crate) valid_end: u64,
+    /// Whether the bytes after `valid_end` hold residue of an interrupted
+    /// append (to be quarantined) rather than only zeroed free space.
+    pub(crate) damaged: bool,
 }
 pub(crate) fn corrupt(offset: u64) -> io::Error {
     io::Error::new(
@@ -237,11 +297,13 @@ pub(crate) fn zero_range(file: &File, from: u64, to: u64) -> io::Result<bool> {
 /// Replay every frame of a journal into a fresh state.
 ///
 /// Replay stops at the first byte that does not begin a checksum-valid frame.
-/// The rest of the file is an unreadable *tail*, the residue of an interrupted
-/// append, when it is all zeros or when no checksum-valid frame starts anywhere
-/// inside it. Under `TailPolicy::Recover` the offset is reported for
-/// quarantine. Otherwise, and always under `TailPolicy::Strict`, it is
-/// corruption. A checksum-valid frame that does not decode is always corruption.
+/// If every byte from there to the end of the file is zero, that is free space
+/// reserved by an earlier append and nothing is wrong. Otherwise the rest of the
+/// file is a damaged *tail*, the residue of an interrupted append, when no
+/// checksum-valid frame starts anywhere inside it: under `TailPolicy::Recover`
+/// it is reported for quarantine. Anything else, and any damaged tail under
+/// `TailPolicy::Strict`, is corruption. A checksum-valid frame that does not
+/// decode is always corruption.
 pub(crate) fn replay(file: &File, policy: TailPolicy) -> io::Result<Replayed> {
     let end = file.metadata()?.len();
     let mut reader = io::BufReader::with_capacity(256 * 1024, file);
@@ -275,18 +337,20 @@ pub(crate) fn replay(file: &File, policy: TailPolicy) -> io::Result<Replayed> {
         // damages the last append, whatever it left behind (a partial frame,
         // zeros or stale data), so a checksum-valid frame anywhere after `pos`
         // proves that the damage is corruption instead.
-        let tail = zero_range(file, pos, end)? || frame_after(file, pos + 1, end)?.is_none();
-        if !tail || policy == TailPolicy::Strict {
+        let damaged = !zero_range(file, pos, end)?;
+        if damaged && (policy == TailPolicy::Strict || frame_after(file, pos + 1, end)?.is_some()) {
             return Err(corrupt(pos));
         }
         return Ok(Replayed {
             state: s,
             valid_end: pos,
+            damaged,
         });
     }
     Ok(Replayed {
         state: s,
         valid_end: pos,
+        damaged: false,
     })
 }
 /// Bytes of candidate frames that `frame_after` may checksum before giving up.
@@ -318,7 +382,7 @@ pub(crate) fn frame_after(file: &File, from: u64, end: u64) -> io::Result<Option
             }
             payload.resize(n as usize, 0);
             pages::read_at(file, &mut payload, o + 8)?;
-            if payload[0] <= 4
+            if payload[0] <= 5
                 && crc(&payload) == u32::from_le_bytes(window[i + 4..i + 8].try_into().unwrap())
             {
                 return Ok(Some(o));
@@ -369,6 +433,30 @@ pub(crate) fn quarantine_tail(file: &mut File, path: &Path, offset: u64) -> io::
         quarantine,
     })
 }
+/// Append `v` as an unsigned LEB128 varint.
+pub(crate) fn put_varint(b: &mut Vec<u8>, mut v: u128) {
+    while v >= 0x80 {
+        b.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    b.push(v as u8);
+}
+/// Read an unsigned LEB128 varint of at most 128 bits.
+pub(crate) fn varint(b: &mut &[u8]) -> io::Result<u128> {
+    let mut v = 0u128;
+    for shift in (0..128).step_by(7) {
+        let byte = take(b, 1)?[0];
+        let bits = u128::from(byte & 0x7f);
+        if shift == 126 && bits > 3 {
+            return Err(bad());
+        }
+        v |= bits << shift;
+        if byte & 0x80 == 0 {
+            return Ok(v);
+        }
+    }
+    Err(bad())
+}
 pub(crate) fn encode(b: &mut Vec<u8>, k: u128, v: &[u8]) -> io::Result<()> {
     if v.len() > LIMIT - 20 || b.len() > LIMIT - 20 - v.len() {
         return Err(bad());
@@ -377,4 +465,34 @@ pub(crate) fn encode(b: &mut Vec<u8>, k: u128, v: &[u8]) -> io::Result<()> {
     b.extend((v.len() as u32).to_le_bytes());
     b.extend(v);
     Ok(())
+}
+
+#[cfg(test)]
+mod varint_tests {
+    use super::*;
+    #[test]
+    fn varints_round_trip_and_reject_overflow() {
+        for v in [
+            0u128,
+            1,
+            127,
+            128,
+            300,
+            u64::MAX as u128,
+            (2u128 << 64) | 7,
+            u128::MAX,
+        ] {
+            let mut b = Vec::new();
+            put_varint(&mut b, v);
+            let mut s = b.as_slice();
+            assert_eq!(varint(&mut s).unwrap(), v);
+            assert!(s.is_empty());
+        }
+        // 19 continuation bytes, or excess high bits, are not a u128.
+        assert!(varint(&mut [0xff; 20].as_slice()).is_err());
+        let mut too_big = vec![0xff; 18];
+        too_big.push(0x04);
+        assert!(varint(&mut too_big.as_slice()).is_err());
+        assert!(varint(&mut [0x80].as_slice()).is_err());
+    }
 }

@@ -107,8 +107,121 @@ impl State {
 /// to copy these out or to publish a new root, never across file I/O.
 struct IndexState {
     disk: Option<Arc<disk_index::DiskIndex>>,
+    /// Index roots of the versions indexed so far: a prefix of all versions.
     roots: Vec<u64>,
     pending: Option<PathBuf>,
+}
+/// A version waiting to be written to the page index.
+struct IndexJob {
+    id: u64,
+    parent: u64,
+    changes: Vec<(u128, Arc<StoredValue>)>,
+}
+#[derive(Default)]
+struct IndexQueue {
+    jobs: std::collections::VecDeque<IndexJob>,
+    closed: bool,
+}
+/// The derived page index, maintained off the commit path.
+///
+/// Commits only enqueue their changes; a background thread writes them to the
+/// index in commit order. Every version is resident in memory, so a read of a
+/// version the index has not reached yet is simply served from memory.
+struct Indexing {
+    /// The page-index writer. Used by the background thread and, under the
+    /// journal lock, by index rebuilds.
+    writer: Mutex<Option<disk_index::DiskIndex>>,
+    view: RwLock<IndexState>,
+    queue: Mutex<IndexQueue>,
+    /// Signalled when a job is queued or the queue is closed.
+    work: std::sync::Condvar,
+    /// Signalled after each job, for callers waiting for the index to catch up.
+    progress: std::sync::Condvar,
+}
+impl Indexing {
+    fn writer(&self) -> MutexGuard<'_, Option<disk_index::DiskIndex>> {
+        self.writer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn view(&self) -> RwLockReadGuard<'_, IndexState> {
+        self.view.read().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn view_mut(&self) -> RwLockWriteGuard<'_, IndexState> {
+        self.view.write().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn queue(&self) -> MutexGuard<'_, IndexQueue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Background loop: index queued versions in order until the queue closes.
+    /// Versions that queued up while the previous batch was written are
+    /// indexed together and written out with one write.
+    fn run(&self) {
+        loop {
+            let jobs: Vec<IndexJob> = {
+                let mut q = self.queue();
+                while q.jobs.is_empty() && !q.closed {
+                    q = self.work.wait(q).unwrap_or_else(PoisonError::into_inner);
+                }
+                if q.jobs.is_empty() {
+                    return;
+                }
+                let n = q.jobs.len().min(256);
+                q.jobs.drain(..n).collect()
+            };
+            self.apply(jobs);
+            let _q = self.queue();
+            self.progress.notify_all();
+        }
+    }
+    fn apply(&self, jobs: Vec<IndexJob>) {
+        let mut w = self.writer();
+        let (mut next, enabled, mut roots) = {
+            let ix = self.view();
+            (ix.roots.len() as u64, ix.disk.is_some(), Vec::new())
+        };
+        let Some(d) = w.as_mut().filter(|_| enabled) else {
+            return;
+        };
+        d.hold();
+        let mut ok = true;
+        for job in jobs {
+            if job.id < next {
+                // A rebuild already covered this version.
+                continue;
+            }
+            let parent = job.parent as usize;
+            let parent_root = if parent < next as usize - roots.len() {
+                self.view().roots.get(parent).copied()
+            } else {
+                roots.get(parent + roots.len() - next as usize).copied()
+            };
+            // The index is derived: losing it never loses committed data.
+            match parent_root.filter(|_| job.id == next) {
+                Some(p) => match d.checkpoint_stored(job.id, p, &job.changes) {
+                    Ok(r) => {
+                        roots.push(r);
+                        next += 1;
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                },
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        // Readers may only see roots whose pages have been written out.
+        ok &= d.release().is_ok();
+        let mut ix = self.view_mut();
+        if ok {
+            ix.roots.extend(roots);
+        } else {
+            *w = None;
+            ix.disk = None;
+        }
+    }
 }
 /// What journal recovery removed from the end of the file on open.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,13 +235,14 @@ pub struct Recovery {
 }
 /// An embedded temporal database.
 ///
-/// Locks are always taken in the order `journal`, `indexer`, `index`, `state`,
-/// and an earlier lock is never acquired while a later one is held.
+/// Locks are always taken in the order `journal`, index writer, index view,
+/// `state`, and an earlier lock is never acquired while a later one is held.
+/// The index queue lock is only ever held alone or with the index view.
 pub struct Database {
     journal: Mutex<Journal>,
-    /// The page-index writer. Only mutations, which hold `journal`, use it.
-    indexer: Mutex<Option<disk_index::DiskIndex>>,
-    index: RwLock<IndexState>,
+    indexing: Arc<Indexing>,
+    /// The background index writer, started when an index is attached.
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     state: RwLock<State>,
     identity: Arc<()>,
     recovery: Option<Recovery>,
@@ -263,6 +377,26 @@ pub enum Resolution {
     Ours,
     Theirs,
 }
+impl Drop for Database {
+    fn drop(&mut self) {
+        // Let the background indexer finish queued versions, then sync.
+        {
+            let mut q = self.indexing.queue();
+            q.closed = true;
+            self.indexing.work.notify_all();
+            self.indexing.progress.notify_all();
+        }
+        let worker = self
+            .worker
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+        let _ = self.sync_index();
+    }
+}
 impl Database {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
@@ -294,24 +428,32 @@ impl Database {
     }
     fn replay_with(path: &Path, mut file: File, policy: TailPolicy) -> io::Result<Self> {
         let replayed = replay(&file, policy)?;
-        let recovery = if replayed.valid_end < file.metadata()?.len() {
+        let recovery = if replayed.damaged {
             Some(quarantine_tail(&mut file, path, replayed.valid_end)?)
         } else {
             None
         };
-        file.seek(SeekFrom::End(0))?;
+        let allocated = file.metadata()?.len();
         let versions = replayed.state.versions.len();
         Ok(Self {
             journal: Mutex::new(Journal {
                 file,
                 poisoned: false,
+                end: replayed.valid_end,
+                allocated,
             }),
-            indexer: Mutex::new(None),
-            index: RwLock::new(IndexState {
-                disk: None,
-                roots: vec![0; versions],
-                pending: None,
+            indexing: Arc::new(Indexing {
+                writer: Mutex::new(None),
+                view: RwLock::new(IndexState {
+                    disk: None,
+                    roots: vec![0; versions],
+                    pending: None,
+                }),
+                queue: Mutex::new(IndexQueue::default()),
+                work: Default::default(),
+                progress: Default::default(),
             }),
+            worker: Mutex::new(None),
             state: RwLock::new(replayed.state),
             identity: Arc::new(()),
             recovery,
@@ -328,10 +470,10 @@ impl Database {
         self.state.write().unwrap_or_else(PoisonError::into_inner)
     }
     fn read_index(&self) -> RwLockReadGuard<'_, IndexState> {
-        self.index.read().unwrap_or_else(PoisonError::into_inner)
+        self.indexing.view()
     }
     fn write_index(&self) -> RwLockWriteGuard<'_, IndexState> {
-        self.index.write().unwrap_or_else(PoisonError::into_inner)
+        self.indexing.view_mut()
     }
     /// The journal, for writing. Refused after a failed write or a writer panic.
     fn writer(&self) -> io::Result<MutexGuard<'_, Journal>> {
@@ -369,48 +511,107 @@ impl Database {
     }
     /// Build index roots for all retained history. The caller holds the journal
     /// lock so that history cannot grow during the rebuild.
+    ///
+    /// The index is switched to deferred syncing first and synced once at the
+    /// end, so a rebuild costs one sync rather than one per version.
     fn build_roots(&self, disk: &mut disk_index::DiskIndex) -> io::Result<Vec<u64>> {
+        disk.defer_sync();
         let s = self.read_state();
         let mut roots = vec![0];
         for i in 1..s.versions.len() {
             let p = s.parents[i][0] as usize;
             roots.push(disk.checkpoint_stored(i as u64, roots[p], &s.deltas[i])?);
         }
+        drop(s);
+        disk.sync()?;
         Ok(roots)
     }
-    fn indexer(&self) -> MutexGuard<'_, Option<disk_index::DiskIndex>> {
-        self.indexer.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Make every page the derived index has written durable. Commits do not
+    /// sync the index (the journal can rebuild it), so call this before a
+    /// planned shutdown to avoid rebuild work on the next open. Dropping the
+    /// database does it too, on a best-effort basis.
+    pub fn sync_index(&self) -> io::Result<()> {
+        let _history = self.quiesce();
+        self.wait_for_index();
+        match self.indexer().as_mut() {
+            Some(d) => d.sync(),
+            None => Ok(()),
+        }
     }
-    /// Extend the page index with a new version. Index I/O happens under the
-    /// writer-only `indexer` lock; readers wait only for the root to be pushed.
+    fn indexer(&self) -> MutexGuard<'_, Option<disk_index::DiskIndex>> {
+        self.indexing.writer()
+    }
+    /// Hand a new version to the background indexer. The caller holds the
+    /// journal lock, so versions are queued in commit order.
     fn checkpoint_index(&self, id: u64, parent: u64, changes: &[(u128, Arc<StoredValue>)]) {
-        let mut w = self.indexer();
-        let (enabled, parent_root) = {
-            let ix = self.read_index();
-            (ix.disk.is_some(), ix.roots[parent as usize])
-        };
-        // The index is derived: losing it never loses committed data.
-        let root = match w.as_mut() {
-            Some(d) if enabled => d.checkpoint_stored(id, parent_root, changes).ok(),
-            _ => None,
-        };
-        if root.is_none() {
-            *w = None;
+        {
+            let mut ix = self.write_index();
+            if ix.disk.is_none() {
+                // No index: keep roots aligned with versions for a later attach.
+                if ix.roots.len() as u64 == id {
+                    ix.roots.push(0);
+                }
+                return;
+            }
         }
-        let mut ix = self.write_index();
-        if root.is_none() {
-            ix.disk = None;
+        let mut q = self.indexing.queue();
+        q.jobs.push_back(IndexJob {
+            id,
+            parent,
+            changes: changes.to_vec(),
+        });
+        self.indexing.work.notify_one();
+    }
+    /// Wait until the background indexer has indexed version `i`, or the index
+    /// has been disabled. Returns whether version `i` is indexed.
+    fn wait_indexed(&self, i: usize) -> bool {
+        let mut q = self.indexing.queue();
+        loop {
+            {
+                let ix = self.read_index();
+                if ix.disk.is_none() {
+                    return false;
+                }
+                if ix.roots.len() > i {
+                    return true;
+                }
+            }
+            if q.closed {
+                return false;
+            }
+            q = self
+                .indexing
+                .progress
+                .wait(q)
+                .unwrap_or_else(PoisonError::into_inner);
         }
-        ix.roots.push(root.unwrap_or(0));
+    }
+    /// Block until every committed version is in the page index (or the index
+    /// is disabled). Reads never need this; it is for callers that want the
+    /// index files to be complete, such as before copying them.
+    pub fn wait_for_index(&self) {
+        let latest = self.latest_id() as usize;
+        self.wait_indexed(latest);
     }
     fn install_index(&self, disk: disk_index::DiskIndex, roots: Vec<u64>) -> io::Result<()> {
         let reader = Arc::new(disk.reader()?);
-        let mut w = self.indexer();
-        *w = Some(disk);
-        let mut ix = self.write_index();
-        ix.disk = Some(reader);
-        ix.pending = None;
-        ix.roots = roots;
+        {
+            let mut w = self.indexer();
+            *w = Some(disk);
+            let mut ix = self.write_index();
+            ix.disk = Some(reader);
+            ix.pending = None;
+            ix.roots = roots;
+        }
+        let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        if worker.is_none() {
+            let indexing = self.indexing.clone();
+            *worker = Some(
+                std::thread::Builder::new()
+                    .name("chronos-indexer".into())
+                    .spawn(move || indexing.run())?,
+            );
+        }
         Ok(())
     }
     pub fn rebuild_index_to(&self, path: impl AsRef<Path>) -> io::Result<()> {
@@ -478,7 +679,8 @@ impl Database {
     ) -> Option<T> {
         let (d, root) = {
             let ix = self.read_index();
-            (ix.disk.clone()?, ix.roots[i])
+            // A version the background indexer has not reached is read from memory.
+            (ix.disk.clone()?, *ix.roots.get(i)?)
         };
         if let Ok(v) = read(&d, root).or_else(|_| read(&d, root)) {
             return Some(v);
@@ -504,6 +706,9 @@ impl Database {
             self.ensure_index()?;
         }
         let i = self.version_index(id)?;
+        if !self.wait_indexed(i) {
+            return Err(io::Error::other("index not enabled"));
+        }
         let (d, root) = {
             let ix = self.read_index();
             let d = ix
@@ -599,8 +804,9 @@ impl Database {
             .map(|(k, v)| (k.clone(), *v))
             .collect()
     }
+    /// Bytes of journal frames, excluding free space reserved for future commits.
     pub fn journal_bytes(&self) -> io::Result<u64> {
-        Ok(self.quiesce().file.metadata()?.len())
+        Ok(self.quiesce().end)
     }
     pub fn lineage(&self, branch: &str) -> io::Result<Vec<u64>> {
         let s = self.read_state();
@@ -617,7 +823,7 @@ impl Database {
     pub fn verify_replay(&self) -> io::Result<()> {
         let mut j = self.writer()?;
         let result = replay(&j.file, TailPolicy::Strict).and_then(|r| {
-            if r.state.same_history(&self.read_state()) {
+            if r.valid_end == j.end && r.state.same_history(&self.read_state()) {
                 Ok(())
             } else {
                 Err(bad())
@@ -686,16 +892,15 @@ impl Database {
         let mut j = self.writer()?;
         let path = path.as_ref();
         let mut out = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let end = j.end;
         let result = (|| {
             let file = &mut j.file;
             file.seek(SeekFrom::Start(8))?;
             out.write_all(MAGIC)?;
-            loop {
+            let mut pos = 8u64;
+            while pos < end {
                 let mut head = [0; 8];
-                if file.read(&mut head[..1])? == 0 {
-                    break;
-                }
-                file.read_exact(&mut head[1..])?;
+                file.read_exact(&mut head)?;
                 let n = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
                 if n > LIMIT {
                     return Err(bad());
@@ -705,6 +910,7 @@ impl Database {
                 if b.is_empty() || crc(&b) != u32::from_le_bytes(head[4..].try_into().unwrap()) {
                     return Err(bad());
                 }
+                pos += 8 + n as u64;
                 if b[0] != 3 {
                     out.write_all(&head)?;
                     out.write_all(&b)?;
@@ -734,11 +940,9 @@ impl Database {
         sync_parent(path)
     }
     pub fn backup_journal(&self, mut out: impl Write) -> io::Result<()> {
-        let mut j = self.writer()?;
-        j.file.seek(SeekFrom::Start(0))?;
-        let result = io::copy(&mut j.file, &mut out);
-        j.file.seek(SeekFrom::End(0))?;
-        result.map(|_| ())
+        let j = self.writer()?;
+        (&j.file).seek(SeekFrom::Start(0))?;
+        io::copy(&mut (&j.file).take(j.end), &mut out).map(|_| ())
     }
     pub fn compact_index_to(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let _history = self.quiesce();
@@ -837,8 +1041,6 @@ impl Database {
                 }
             }
         }
-        let mut b = header(4, &tx.branch)?;
-        b.extend(parent.to_le_bytes());
         let mut appends = tx.appends;
         let mut edge = current.root.as_deref();
         let mut last_key = None;
@@ -846,6 +1048,9 @@ impl Database {
             last_key = Some(n.key);
             edge = n.right.as_deref();
         }
+        // (key, is a suffix of the current value, bytes), in key order.
+        let mut records: Vec<(u128, bool, Arc<[u8]>)> =
+            Vec::with_capacity(tx.writes.len() + appends.len());
         for (k, v) in tx.writes {
             let v = if let Some(suffix) = appends.remove(&k) {
                 let mut full = v.to_vec();
@@ -854,34 +1059,36 @@ impl Database {
             } else {
                 v
             };
+            if v.len() > LIMIT - 20 {
+                return Err(bad());
+            }
             if let Some(old) = last_key
                 .filter(|&max| k <= max)
                 .and_then(|_| current.get_ns(k))
             {
-                if v.len() <= LIMIT - 20 && v.len() > old.len() && v.starts_with(&old) {
-                    let suffix = &v[old.len()..];
-                    if b.len() > LIMIT - 20 - suffix.len() {
-                        return Err(bad());
-                    }
-                    b.extend(k.to_le_bytes());
-                    b.extend(((suffix.len() as u32) | 0x8000_0000).to_le_bytes());
-                    b.extend(suffix);
+                if v.len() > old.len() && v.starts_with(&old) {
+                    records.push((k, true, Arc::from(&v[old.len()..])));
                     continue;
                 }
             }
-            encode(&mut b, k, &v)?;
+            records.push((k, false, v));
         }
         for (k, suffix) in appends {
-            if get(&current.root, k).is_some() {
-                if b.len() > LIMIT - 20 - suffix.len() {
-                    return Err(bad());
-                }
-                b.extend(k.to_le_bytes());
-                b.extend(((suffix.len() as u32) | 0x8000_0000).to_le_bytes());
-                b.extend(suffix);
-            } else {
-                encode(&mut b, k, &suffix)?;
+            let existing = get(&current.root, k).is_some();
+            records.push((k, existing, Arc::from(suffix)));
+        }
+        records.sort_unstable_by_key(|r| r.0);
+        let mut b = header(5, &tx.branch)?;
+        b.extend(parent.to_le_bytes());
+        let mut previous = None;
+        for (k, suffix, v) in &records {
+            put_varint(&mut b, previous.map_or(*k, |p| k - p));
+            put_varint(&mut b, ((v.len() as u128) << 1) | u128::from(*suffix));
+            b.extend_from_slice(v);
+            if b.len() > LIMIT {
+                return Err(bad());
             }
+            previous = Some(*k);
         }
         Ok(b)
     }
@@ -1725,7 +1932,10 @@ mod write_failure_tests {
         // Reads keep working, and the file holds exactly the durable prefix.
         assert_eq!(db.current().get(1).unwrap().as_ref(), b"durable");
         drop(db);
-        assert_eq!(std::fs::read(&p)?, durable);
+        // The file holds exactly the durable frames, then only reserved zeros.
+        let file = std::fs::read(&p)?;
+        assert_eq!(file[..durable.len()], durable[..]);
+        assert!(file[durable.len()..].iter().all(|&b| b == 0));
         let db = Database::open(&p)?;
         assert!(db.recovery().is_none());
         assert_eq!(db.latest_id(), 1);

@@ -79,6 +79,15 @@ fn torn_tail() {
         let mut t = d.begin();
         t.put(1, vec![7]);
         d.commit(t).unwrap();
+        // Drop the reserved free space: frames end at the end of the file.
+        let len = d.journal_bytes().unwrap();
+        drop(d);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p.0)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
     }
     let len = std::fs::metadata(&p.0).unwrap().len();
     std::fs::OpenOptions::new()
@@ -99,6 +108,15 @@ fn checksum_rejects_corruption() {
         let mut t = d.begin();
         t.put(1, vec![7]);
         d.commit(t).unwrap();
+        // Drop the reserved free space: frames end at the end of the file.
+        let len = d.journal_bytes().unwrap();
+        drop(d);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p.0)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
     }
     let mut b = std::fs::read(&p.0).unwrap();
     *b.last_mut().unwrap() ^= 1;

@@ -93,10 +93,15 @@ fn record(dir: &Dir) -> io::Result<Recording> {
     let mut t = db.begin();
     t.put(42, vec![0x5a; 300_000]);
     db.commit(t)?;
-    points.push((db.journal_bytes()?, signature(&db)?));
+    let end = db.journal_bytes()?;
+    points.push((end, signature(&db)?));
     drop(sql);
     drop(db);
-    Ok((fs::read(&path)?, points))
+    // Crash points are cuts of the frames; zeroed reservations are tested apart.
+    let mut journal = fs::read(&path)?;
+    assert!(journal[end as usize..].iter().all(|&b| b == 0));
+    journal.truncate(end as usize);
+    Ok((journal, points))
 }
 
 /// The state that must be recovered from a damaged journal: that of the last

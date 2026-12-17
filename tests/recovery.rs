@@ -32,7 +32,8 @@ impl Drop for Dir {
     }
 }
 
-/// Create a journal with three committed keys and return its length.
+/// Create a journal with three committed keys, trim the reserved free space
+/// (the layout of a compacted or 0.1.0 journal) and return its length.
 fn three_commits(path: &PathBuf) -> io::Result<u64> {
     let db = Database::open(path)?;
     for i in 0..3 {
@@ -40,8 +41,13 @@ fn three_commits(path: &PathBuf) -> io::Result<u64> {
         t.put(i, format!("value-{i}").into_bytes());
         db.commit(t)?;
     }
+    let len = db.journal_bytes()?;
     drop(db);
-    Ok(fs::metadata(path)?.len())
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_len(len)?;
+    Ok(len)
 }
 
 fn assert_intact(db: &Database) {
@@ -57,7 +63,7 @@ fn assert_intact(db: &Database) {
 }
 
 #[test]
-fn zero_filled_tail_is_recovered() -> io::Result<()> {
+fn zero_filled_tail_is_free_space() -> io::Result<()> {
     for zeros in [1usize, 7, 8, 9, 4096, 70_000] {
         let dir = Dir::new("zeros");
         let path = dir.0.join("db");
@@ -66,12 +72,14 @@ fn zero_filled_tail_is_recovered() -> io::Result<()> {
             .append(true)
             .open(&path)?
             .write_all(&vec![0; zeros])?;
+        // Zeros after the last frame carry no data: they are reserved space,
+        // not damage, so nothing is quarantined and strict opening accepts them.
+        drop(Database::open_strict(&path)?);
         let db = Database::open(&path)?;
         assert_intact(&db);
-        let r = db.recovery().expect("tail was repaired");
-        assert_eq!((r.offset, r.bytes), (len, zeros as u64));
-        assert_eq!(fs::read(&r.quarantine)?, vec![0; zeros]);
-        // The repaired journal accepts new commits and reopens cleanly.
+        assert!(db.recovery().is_none());
+        assert_eq!(db.journal_bytes()?, len);
+        // New commits go into the zeroed space and the journal reopens cleanly.
         let mut t = db.begin();
         t.put(9, b"after".to_vec());
         db.commit(t)?;
@@ -92,11 +100,13 @@ fn torn_final_frame_contents_are_recovered() -> io::Result<()> {
     let mut tx = t.begin();
     tx.put(5, vec![7; 600]);
     t.commit(tx)?;
+    let end = t.journal_bytes()? as usize;
     drop(t);
-    // Simulate a lost sector: the frame has its full length but stale contents.
+    // Simulate a lost sector inside the reserved space: the frame has its full
+    // length but stale contents, followed by the remaining zeroed reservation.
     let mut bytes = fs::read(&path)?;
-    let end = bytes.len();
-    bytes[end - 300..].fill(0xAA);
+    assert!(bytes.len() > end, "the journal reserves space ahead");
+    bytes[end - 300..end].fill(0xAA);
     fs::write(&path, &bytes)?;
     assert!(Database::open_strict(&path).is_err());
     t = Database::open(&path)?;
@@ -304,5 +314,90 @@ fn indexed_reads_are_correct_and_unblocked_during_checkpoints() -> io::Result<()
         p99 < Duration::from_millis(5),
         "p99 indexed read latency {p99:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn torn_append_into_reserved_space_is_quarantined() -> io::Result<()> {
+    let dir = Dir::new("reserved");
+    let path = dir.0.join("db");
+    let db = Database::open(&path)?;
+    let mut t = db.begin();
+    t.put(1, b"kept".to_vec());
+    db.commit(t)?;
+    let kept = db.journal_bytes()?;
+    let mut t = db.begin();
+    t.put(2, vec![9; 5000]);
+    db.commit(t)?;
+    let end = db.journal_bytes()?;
+    drop(db);
+    // Keep only the first half of the second frame, as if the write tore; the
+    // rest of the reservation stays zero.
+    let mut bytes = fs::read(&path)?;
+    let mid = ((kept + end) / 2) as usize;
+    bytes[mid..end as usize].fill(0);
+    fs::write(&path, &bytes)?;
+    assert!(Database::open_strict(&path).is_err());
+    let db = Database::open(&path)?;
+    let r = db.recovery().cloned().expect("torn frame quarantined");
+    assert_eq!(r.offset, kept);
+    assert_eq!(db.latest_id(), 1);
+    assert!(db.current().get(2).is_none());
+    assert_eq!(db.journal_bytes()?, kept);
+    // The journal keeps working after the repair.
+    let mut t = db.begin();
+    t.put(3, b"after".to_vec());
+    db.commit(t)?;
+    drop(db);
+    let db = Database::open(&path)?;
+    assert!(db.recovery().is_none());
+    assert_eq!(db.current().get(3).unwrap().as_ref(), b"after");
+    Ok(())
+}
+
+#[test]
+fn lost_unsynced_index_pages_never_produce_wrong_reads() -> io::Result<()> {
+    // With deferred index syncing, a crash can lose any subset of recent index
+    // pages, including earlier pages while later ones survive. Simulate that
+    // by zeroing page ranges, then check every read against the journal.
+    let dir = Dir::new("index-loss");
+    let (path, pages) = (dir.0.join("db"), dir.0.join("pages"));
+    {
+        let db = Database::open_indexed(&path, &pages)?;
+        for i in 0..60u64 {
+            let mut t = db.begin();
+            t.put(
+                i % 17,
+                vec![(i % 251) as u8; 300 + (i as usize * 97) % 9000],
+            );
+            t.put(1000 + i, i.to_le_bytes().to_vec());
+            db.commit(t)?;
+        }
+    }
+    let original = fs::read(&pages)?;
+    let page = 4096usize;
+    let count = original.len() / page;
+    for (from, to) in [
+        (count / 2, count / 2 + 3),
+        (count - 6, count - 3),
+        (1, 4),
+        (count / 3, count),
+    ] {
+        let mut damaged = original.clone();
+        damaged[from * page..to * page].fill(0);
+        fs::write(&pages, &damaged)?;
+        let db = Database::open_indexed(&path, &pages)?;
+        for id in [1, 20, 45, db.latest_id()] {
+            let snap = db.snapshot(id).unwrap();
+            for k in (0..17).chain(1000..1060) {
+                let want = snap.get(k).map(|v| v.to_vec());
+                assert_eq!(
+                    db.read_at(id, k)?,
+                    want,
+                    "pages {from}..{to}, version {id}, key {k}"
+                );
+            }
+        }
+    }
     Ok(())
 }
