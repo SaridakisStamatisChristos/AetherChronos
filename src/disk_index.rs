@@ -91,6 +91,15 @@ fn load_value(&self,id:u64)->io::Result<Vec<u8>>{
  if ready||children.is_empty(){let mut n=own;for c in children{let m=*lengths.get(&c).ok_or_else(bad)?;if t==6&&m==0{return Err(bad())}n=n.checked_add(m).filter(|n|*n<=64*1024*1024).ok_or_else(bad)?;}lengths.insert(p,n);}else{stack.push((p,true));for c in children{if !lengths.contains_key(&c){stack.push((c,false));}}}}
  let size=*lengths.get(&id).ok_or_else(bad)?;let mut out=Vec::new();out.try_reserve_exact(size).map_err(|_|bad())?;let mut stack=vec![id];while let Some(p)=stack.pop(){let(t,b)=self.pages.read(p)?;match t{4=>{out.extend(&b[8..]);let next=num(&b,0);if next!=0{stack.push(next)}},6=>{stack.push(num(&b,8));stack.push(num(&b,0));},_=>return Err(bad())}}if out.len()!=size{return Err(bad())}Ok(out)
 }
+// Journal replay may use an authenticated parent value and its exact suffix.
+pub(crate) fn checkpoint_stored(&mut self,version:u64,parent:u64,entries:&[(u128,Arc<crate::StoredValue>)])->io::Result<u64>{
+ self.discover_checkpoints()?;
+ if self.checkpoints.contains_key(&(version,parent)){let full:Vec<_>=entries.iter().map(|(k,v)|(*k,v.bytes())).collect();return self.checkpoint(version,parent,full.iter().map(|(k,v)|(*k,v.as_ref())))}
+ let mut root=parent;self.staging=true;
+ let result=(||->io::Result<u64>{for(k,v)in entries{let old=self.value_id(root,*k)?;if v.prefix.is_some()&&old!=0&&old&(INLINE|SLOT|STAGED)==0{let suffix=self.store_chunks(&v.suffix)?;let mut b=old.to_le_bytes().to_vec();b.extend(suffix.to_le_bytes());let next=self.pages.append_buffered(6,&b)?;root=self.insert(root,*k,next)?;}else{root=self.put_buffered(root,*k,&v.bytes())?;}}Ok(root)})();
+ self.staging=false;let result=result.and_then(|id|{self.flush_small()?;self.materialize(id)});self.staged.clear();self.small.clear();self.small_ids.clear();let root=result?;
+ let mut b=Vec::new();for n in [version,parent,root]{b.extend(n.to_le_bytes());}self.pages.append_buffered(5,&b)?;self.pages.flush()?;self.checkpoints.entry((version,parent)).or_default().push(root);Ok(root)
+}
 fn put_buffered(&mut self,root:u64,k:u128,value:&[u8])->io::Result<u64>{if value.len()>64*1024*1024{return Err(bad())}let existing=self.value_id(root,k)?;if existing!=0&&self.load_value(existing)?.as_slice()==value{return Ok(root)}if value.len()<=7{return self.insert(root,k,inline(value))}if value.len()<=SMALL{let id=STAGED|self.small.len() as u64;self.small.push(value.to_vec());return self.insert(root,k,id)}let old=existing;let next=if old!=0&&old&(INLINE|SLOT|STAGED)==0{let previous=self.load_value(old)?;if value==previous.as_slice(){old}else if value.starts_with(&previous){let suffix=self.store_chunks(&value[previous.len()..])?;let mut b=old.to_le_bytes().to_vec();b.extend(suffix.to_le_bytes());self.pages.append_buffered(6,&b)?}else{self.store_chunks(value)?}}else{self.store_chunks(value)?};self.insert(root,k,next)}
 pub fn get(&mut self,root:u64,k:u64)->io::Result<Option<Vec<u8>>>{self.get_ns(root,k as u128)}
 pub(crate) fn get_ns(&self,root:u64,k:u128)->io::Result<Option<Vec<u8>>>{let id=self.value_id(root,k)?;if id==0{Ok(None)}else{self.load_value(id).map(Some)}}
