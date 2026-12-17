@@ -11,6 +11,7 @@ fn bad()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"invalid Chronos p
 pub struct Pages{file:File,count:u64,poisoned:bool}
 impl Pages{
 pub fn open(path:impl AsRef<Path>)->io::Result<Self>{let mut file=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;file.try_lock().map_err(|e|io::Error::other(format!("{e}")))?;let len=file.metadata()?.len();if len==0{let mut h=[0;PAGE_SIZE];h[..8].copy_from_slice(b"CHPAGE01");file.write_all(&h)?;file.sync_all()?;}file.seek(SeekFrom::Start(0))?;let mut h=[0;PAGE_SIZE];file.read_exact(&mut h)?;if &h[..8]!=b"CHPAGE01"||h[8..].iter().any(|&v|v!=0){return Err(bad())}let len=file.metadata()?.len();let complete=len/PAGE_SIZE as u64;if len%PAGE_SIZE as u64!=0{file.set_len(complete*PAGE_SIZE as u64)?;file.sync_all()?;}Ok(Self{file,count:complete-1,poisoned:false})}
+pub(crate) fn kind_hint(&self,id:u64)->io::Result<u8>{if id==0||id>self.count{return Err(bad())}let mut b=[0;1];let off=id.checked_mul(PAGE_SIZE as u64).and_then(|v|v.checked_add(8)).ok_or_else(bad)?;read_at(&self.file,&mut b,off)?;Ok(b[0])}
 pub fn count(&self)->u64{self.count}
 pub fn append(&mut self,kind:u8,payload:&[u8])->io::Result<u64>{let id=self.append_buffered(kind,payload)?;self.flush()?;Ok(id)}
 pub fn flush(&mut self)->io::Result<()>{if self.poisoned{return Err(io::Error::other("page store requires reopen"))}if let Err(e)=self.file.sync_all(){self.poisoned=true;return Err(e)}Ok(())}
