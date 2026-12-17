@@ -16,6 +16,15 @@ impl ClockCache{
 const STAGED:u64=1<<63;
 const INLINE:u64=1<<62;
 const SLOT:u64=1<<61;
+// Physical page offsets fit below bit 52. Tag compact eight-byte values
+// separately from variable-length inline values and slotted references.
+const WORD: u64 = 1 << 60;
+const EMBEDDED: u64 = 1 << 59;
+fn compact(v: &[u8]) -> Option<u64> {
+    if v.len() <= 7 { return Some(inline(v)); }
+    let word = u64::from_le_bytes(v.try_into().ok()?);
+    (word < WORD).then_some(WORD | word)
+}
 const SMALL:usize=128;
 fn inline(v:&[u8])->u64{let mut b=[0u8;8];b[..v.len()].copy_from_slice(v);b[7]=0x40|v.len() as u8;u64::from_le_bytes(b)}
 fn inline_bytes(id:u64)->io::Result<Vec<u8>>{let b=id.to_le_bytes();let n=(b[7]&15) as usize;if n>7||b[7]!=(0x40|n as u8)||b[n..7].iter().any(|&x|x!=0){return Err(bad())}Ok(b[..n].to_vec())}
@@ -28,24 +37,83 @@ impl Node {
 pub struct DiskIndex{staged:Vec<Node>,staging:bool,small:Vec<Vec<u8>>,small_ids:Vec<u64>,cache:std::sync::Mutex<ClockCache>,pages:Pages,recovery_pending:bool,checkpoints:std::collections::BTreeMap<(u64,u64),Vec<u64>>}
 impl DiskIndex{
 pub fn open(path:impl AsRef<std::path::Path>)->io::Result<Self>{let pages=Pages::open(path)?;let recovery_pending=pages.count()!=0;let checkpoints=Default::default();Ok(Self{staged:Vec::new(),staging:false,small:Vec::new(),small_ids:Vec::new(),cache:std::sync::Mutex::new(ClockCache::new(4096)),pages,recovery_pending,checkpoints})}
-fn discover_checkpoints(&mut self)->io::Result<()> {if !self.recovery_pending{return Ok(())}for id in 1..=self.pages.count(){if self.pages.kind_hint(id)?!=5{continue}if let Ok((5,b))=self.pages.read(id){if b.len()==24{let root=num(&b,16);if root<id{self.checkpoints.entry((num(&b,0),num(&b,8))).or_default().push(root);}}}}self.recovery_pending=false;Ok(())}
+fn discover_checkpoints(&mut self)->io::Result<()> {if !self.recovery_pending{return Ok(())}for id in 1..=self.pages.count(){match self.pages.kind_hint(id)? {
+    11 => {
+        if let Ok((11, b)) = self.pages.read(id) {
+            if b.len() >= 20 && num(&b, 8) < id {
+                self.checkpoints.entry((num(&b, 0), num(&b, 8))).or_default().push(id);
+            }
+        }
+        continue;
+    }
+    5 => {}
+    _ => continue,
+}if let Ok((5,b))=self.pages.read(id){if b.len()==24{let root=num(&b,16);if root<id{self.checkpoints.entry((num(&b,0),num(&b,8))).or_default().push(root);}}}}self.recovery_pending=false;Ok(())}
 pub fn cache_stats(&self)->CacheStats{self.cache.lock().unwrap().stats}
-fn node(&self,id:u64)->io::Result<Node>{
- if id&STAGED!=0{return self.staged.get((id&!STAGED) as usize).cloned().ok_or_else(bad)}
- if let Some(n)=self.cache.lock().unwrap().get(id){return Ok((*n).clone())}
- let(t,b)=self.pages.read(id)?;
- if !matches!(t,7|8)||b.is_empty()||b.len()%24!=0||b.len()/24>FANOUT{return Err(bad())}
- let mut v=Vec::new();for c in b.chunks_exact(24){let k=u128::from_le_bytes(c[..16].try_into().unwrap());let p=num(c,16);if k>>64>2||p==0||(if t==7&&p&INLINE!=0{inline_bytes(p).is_err()}else if t==7&&p&SLOT!=0{let page=(p&!SLOT)>>8;page==0||page>=id}else{p>=id})||v.last().is_some_and(|x:&(u128,u64)|x.0>=k){return Err(bad())}v.push((k,p));}
- let n=if t==7{Node::Leaf(v)}else{Node::Internal(v)};
- self.cache.lock().unwrap().insert(id,Arc::new(n.clone()));Ok(n)
+fn node(&self, id: u64) -> io::Result<Node> {
+    if id & STAGED != 0 {
+        return self.staged.get((id & !STAGED) as usize).cloned().ok_or_else(bad);
+    }
+    Ok((*self.shared_node(id)?).clone())
+}
+
+fn shared_node(&self, id: u64) -> io::Result<Arc<Node>> {
+    if let Some(node) = self.cache.lock().unwrap().get(id) { return Ok(node); }
+    let page = id & !EMBEDDED;
+    let (kind, bytes) = self.pages.read(page)?;
+    let (leaf, width, body) = match kind {
+        7 | 8 if page == id => (kind == 7, 24, bytes.as_slice()),
+        11 if bytes.len() >= 20 => {
+            // Checkpoint header, internal root and one child leaf share a page.
+            let count = u16::from_le_bytes([bytes[16], bytes[17]]) as usize;
+            let child = u16::from_le_bytes([bytes[18], bytes[19]]) as usize;
+            let split = 20 + count * 16;
+            if !(2..=FANOUT).contains(&count) || child >= count || split >= bytes.len()
+                || num(&bytes, 20 + child * 16 + 8) != (page | EMBEDDED)
+                || num(&bytes, 8) >= page { return Err(bad()); }
+            if id == page { (false, 16, &bytes[20..split]) }
+            else { (true, 16, &bytes[split..]) }
+        }
+        _ => return Err(bad()),
+    };
+    if body.is_empty() || body.len() % width != 0 || body.len()/width > FANOUT {
+        return Err(bad());
+    }
+    let mut entries = Vec::with_capacity(body.len()/width);
+    for chunk in body.chunks_exact(width) {
+        let k = if width == 16 { num(chunk, 0) as u128 }
+                else { u128::from_le_bytes(chunk[..16].try_into().unwrap()) };
+        let p = num(chunk, width-8);
+        let invalid = if !leaf {
+            let target = p & !EMBEDDED;
+            target == 0 || (target >= page && !(kind == 11 && p == (page | EMBEDDED)))
+        } else if p & STAGED != 0 { true }
+        else if p & INLINE != 0 { inline_bytes(p).is_err() }
+        else if p & SLOT != 0 {
+            let target = (p & !SLOT) >> 8;
+            target == 0 || target >= page
+        } else { p & WORD == 0 && p >= page };
+        if k >> 64 > 2 || p == 0 || invalid ||
+            entries.last().is_some_and(|x: &(u128,u64)| x.0 >= k) { return Err(bad()); }
+        entries.push((k,p));
+    }
+    let node = Arc::new(if leaf { Node::Leaf(entries) } else { Node::Internal(entries) });
+    self.cache.lock().unwrap().insert(id, node.clone());
+    Ok(node)
 }
 fn save(&mut self,n:Node)->io::Result<u64>{
  if n.entries().is_empty()||n.entries().len()>FANOUT{return Err(bad())}
  if self.staging{let id=STAGED|self.staged.len() as u64;self.staged.push(n);return Ok(id)}
- let mut b=Vec::new();for(k,p)in n.entries(){b.extend(k.to_le_bytes());b.extend(p.to_le_bytes());}self.pages.append_buffered(if matches!(n,Node::Leaf(_)){7}else{8},&b)
+ let mut b=Vec::with_capacity(n.entries().len()*24);for(k,p)in n.entries(){b.extend(k.to_le_bytes());b.extend(p.to_le_bytes());}self.pages.append_buffered(if matches!(n,Node::Leaf(_)){7}else{8},&b)
 }
 fn insert_rec(&mut self,id:u64,k:u128,value:u64)->io::Result<Vec<(u128,u64)>>{
- let n=if id==0{Node::Leaf(Vec::new())}else{self.node(id)?};
+ // A staged path belongs only to the current batch. Move its vectors
+ // into the replacement instead of copying them for every inserted key.
+ let n = if id == 0 { Node::Leaf(Vec::new()) }
+ else if self.staging && id & STAGED != 0 {
+     let slot = self.staged.get_mut((id & !STAGED) as usize).ok_or_else(bad)?;
+     std::mem::replace(slot, Node::Leaf(Vec::new()))
+ } else { self.node(id)? };
  let (leaf,mut v)=match n{Node::Leaf(v)=>(true,v),Node::Internal(v)=>(false,v)};
  if leaf{match v.binary_search_by_key(&k,|x|x.0){Ok(i)=>v[i].1=value,Err(i)=>v.insert(i,(k,value))}}
  else{let i=v.partition_point(|x|x.0<k).min(v.len()-1);let replacement=self.insert_rec(v[i].1,k,value)?;v.splice(i..i+1,replacement);}
@@ -78,11 +146,18 @@ fn materialize(&mut self,id:u64)->io::Result<u64>{if id&STAGED==0{return Ok(id)}
 fn stage_batch<'a>(&mut self,mut root:u64,entries:impl IntoIterator<Item=(u128,&'a [u8])>)->io::Result<u64>{let entries:std::collections::BTreeMap<_,_>=entries.into_iter().collect();self.staging=true;let result=(||{for(k,v)in entries{root=self.put_buffered(root,k,v)?;}Ok(root)})();self.staging=false;let result=result.and_then(|id|{self.flush_small()?;self.materialize(id)});self.staged.clear();self.small.clear();self.small_ids.clear();result}
 // Value descriptors reference immutable older pages. A prefix extension
 // writes only the suffix and a descriptor, never another copy of the prefix.
-fn value_id(&self,mut root:u64,k:u128)->io::Result<u64>{while root!=0{match self.node(root)?{Node::Leaf(v)=>return Ok(v.binary_search_by_key(&k,|x|x.0).ok().map_or(0,|i|v[i].1)),Node::Internal(v)=>{let i=v.partition_point(|x|x.0<k);if i==v.len(){return Ok(0)}root=v[i].1;}}}Ok(0)}
+fn value_id(&self,mut root:u64,k:u128)->io::Result<u64>{while root!=0{let shared;
+ let node = if root & STAGED != 0 {
+     self.staged.get((root & !STAGED) as usize).ok_or_else(bad)?
+ } else {
+     shared = self.shared_node(root)?;
+     shared.as_ref()
+ };
+ match node{Node::Leaf(v)=>return Ok(v.binary_search_by_key(&k,|x|x.0).ok().map_or(0,|i|v[i].1)),Node::Internal(v)=>{let i=v.partition_point(|x|x.0<k);if i==v.len(){return Ok(0)}root=v[i].1;}}}Ok(0)}
 fn flush_small(&mut self)->io::Result<()> {let mut i=0;while i<self.small.len(){let start=i;let mut size=2;while i<self.small.len()&&i-start<255&&size+4+self.small[i].len()<=PAYLOAD{size+=4+self.small[i].len();i+=1;}let count=i-start;if count==0{return Err(bad())}let mut b=vec![0;2+4*count];b[..2].copy_from_slice(&(count as u16).to_le_bytes());for (j,v) in self.small[start..i].iter().enumerate(){let off=b.len();b[2+4*j..4+4*j].copy_from_slice(&(off as u16).to_le_bytes());b[4+4*j..6+4*j].copy_from_slice(&(v.len() as u16).to_le_bytes());b.extend(v);}let page=self.pages.append_buffered(9,&b)?;if page>=SLOT>>8{return Err(bad())}for j in 0..count{self.small_ids.push(SLOT|(page<<8)|j as u64);}}Ok(())}
 fn store_chunks(&mut self,value:&[u8])->io::Result<u64>{let mut next=0;for chunk in value.rchunks(PAYLOAD-8){let mut b=u64::to_le_bytes(next).to_vec();b.extend(chunk);next=self.pages.append_buffered(4,&b)?;}if next==0{next=self.pages.append_buffered(4,&0u64.to_le_bytes())?;}Ok(next)}
 fn load_value(&self,id:u64)->io::Result<Vec<u8>>{
- if id&STAGED!=0{return self.small.get((id&!STAGED) as usize).cloned().ok_or_else(bad)}if id&INLINE!=0{return inline_bytes(id)}if id&SLOT!=0{let page=(id&!SLOT)>>8;let slot=(id&255) as usize;let(t,b)=self.pages.read(page)?;if t!=9||b.len()<2{return Err(bad())}let n=u16::from_le_bytes(b[..2].try_into().unwrap()) as usize;if n==0||n>255||slot>=n||2+4*n>b.len(){return Err(bad())}let mut end=2+4*n;let mut result=None;for j in 0..n{let off=u16::from_le_bytes(b[2+4*j..4+4*j].try_into().unwrap()) as usize;let len=u16::from_le_bytes(b[4+4*j..6+4*j].try_into().unwrap()) as usize;if off!=end||len<8||len>SMALL||off+len>b.len(){return Err(bad())}end=off+len;if j==slot{result=Some(b[off..end].to_vec());}}if end!=b.len(){return Err(bad())}return result.ok_or_else(bad)}if id==0{return Err(bad())}let (kind,first)=self.pages.read(id)?;if kind==4&&first.len()>=8&&num(&first,0)==0{return Ok(first[8..].to_vec())}
+ if id&STAGED!=0{return self.small.get((id&!STAGED) as usize).cloned().ok_or_else(bad)}if id&INLINE!=0{return inline_bytes(id)}if id&(SLOT|WORD)==WORD{return Ok((id ^ WORD).to_le_bytes().to_vec())}if id&SLOT!=0{let page=(id&!SLOT)>>8;let slot=(id&255) as usize;let(t,b)=self.pages.read(page)?;if t!=9||b.len()<2{return Err(bad())}let n=u16::from_le_bytes(b[..2].try_into().unwrap()) as usize;if n==0||n>255||slot>=n||2+4*n>b.len(){return Err(bad())}let mut end=2+4*n;let mut result=None;for j in 0..n{let off=u16::from_le_bytes(b[2+4*j..4+4*j].try_into().unwrap()) as usize;let len=u16::from_le_bytes(b[4+4*j..6+4*j].try_into().unwrap()) as usize;if off!=end||len<8||len>SMALL||off+len>b.len(){return Err(bad())}end=off+len;if j==slot{result=Some(b[off..end].to_vec());}}if end!=b.len(){return Err(bad())}return result.ok_or_else(bad)}if id==0{return Err(bad())}let (kind,first)=self.pages.read(id)?;if kind==4&&first.len()>=8&&num(&first,0)==0{return Ok(first[8..].to_vec())}
 
  // Validate the reachable DAG once before expanding it. Checked lengths prevent
  // tiny malicious descriptor graphs from triggering exponential materialization.
@@ -91,16 +166,142 @@ fn load_value(&self,id:u64)->io::Result<Vec<u8>>{
  if ready||children.is_empty(){let mut n=own;for c in children{let m=*lengths.get(&c).ok_or_else(bad)?;if matches!(t,6|10)&&m==0{return Err(bad())}n=n.checked_add(m).filter(|n|*n<=64*1024*1024).ok_or_else(bad)?;}lengths.insert(p,n);}else{stack.push((p,true));for c in children{if !lengths.contains_key(&c){stack.push((c,false));}}}}
  let size=*lengths.get(&id).ok_or_else(bad)?;let mut out=Vec::new();out.try_reserve_exact(size).map_err(|_|bad())?;let mut stack=vec![id];while let Some(p)=stack.pop(){let(t,b)=self.pages.read(p)?;match t{4=>{out.extend(&b[8..]);let next=num(&b,0);if next!=0{stack.push(next)}},6|10=>{stack.push(num(&b,8));stack.push(num(&b,0));},_=>return Err(bad())}}if out.len()!=size{return Err(bad())}Ok(out)
 }
+// Append sorted changes down the right spine. Fill complete nodes first,
+// leaving at least half a page for the final non-root sibling.
+fn pack_level(&mut self, entries: Vec<(u128,u64)>, leaf: bool) -> io::Result<Vec<(u128,u64)>> {
+    let mut iter = entries.into_iter();
+    let mut level = Vec::new();
+    while iter.len() != 0 {
+        let n = if iter.len() <= FANOUT { iter.len() }
+                else { FANOUT.min(iter.len() - FANOUT / 2) };
+        let part: Vec<_> = iter.by_ref().take(n).collect();
+        let max = part.last().ok_or_else(bad)?.0;
+        let node = if leaf { Node::Leaf(part) } else { Node::Internal(part) };
+        level.push((max, self.save(node)?));
+    }
+    Ok(level)
+}
+
+fn append_level(&mut self, id: u64, rows: &[(u128,u64)]) -> io::Result<Vec<(u128,u64)>> {
+    let node = if id == 0 { Node::Leaf(Vec::new()) } else { self.node(id)? };
+    match node {
+        Node::Leaf(mut v) => {
+            v.extend_from_slice(rows);
+            self.pack_level(v, true)
+        }
+        Node::Internal(mut v) => {
+            let (_, last) = v.pop().ok_or_else(bad)?;
+            v.extend(self.append_level(last, rows)?);
+            self.pack_level(v, false)
+        }
+    }
+}
+
+fn stage_compact(&mut self, parent: u64, rows: &[(u128,u64)]) -> io::Result<u64> {
+    if rows.windows(2).all(|p| p[0].0 < p[1].0)
+        && (parent == 0 || self.shared_node(parent)?.max()? < rows[0].0) {
+        let mut level = self.append_level(parent, rows)?;
+        while level.len() > 1 { level = self.pack_level(level, false)?; }
+        return Ok(level[0].1);
+    }
+    let mut root = parent;
+    for &(k,v) in rows { root = self.insert(root, k, v)?; }
+    Ok(root)
+}
+
+// Reconstruct the expected path from journal changes and an already verified
+// parent. Unchanged subtrees must have the exact same immutable page IDs.
+fn matches_stage(&self, expected: u64, actual: u64) -> io::Result<bool> {
+    if expected & STAGED == 0 { return Ok(expected == actual); }
+    let node = self.staged.get((expected & !STAGED) as usize).ok_or_else(bad)?;
+    let loaded = self.shared_node(actual)?;
+    match (node, loaded.as_ref()) {
+        (Node::Leaf(a), Node::Leaf(b)) => Ok(a == b),
+        (Node::Internal(a), Node::Internal(b)) if a.len() == b.len() => {
+            for (&(ka, pa), &(kb, pb)) in a.iter().zip(b) {
+                if ka != kb || !self.matches_stage(pa, pb)? { return Ok(false); }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+// For shallow trees combine a changed leaf, the root and checkpoint into
+// a single checksummed page. Older embedded leaves remain addressable.
+fn packed_root(&mut self, version: u64, parent: u64, staged: u64) -> io::Result<Option<u64>> {
+    let Node::Internal(mut root) = self.node(staged)? else { return Ok(None) };
+    if root.last().ok_or_else(bad)?.0 > u64::MAX as u128 { return Ok(None); }
+    let Some(i) = root.iter().rposition(|x| x.1 & STAGED != 0) else { return Ok(None) };
+    let Node::Leaf(leaf) = self.node(root[i].1)? else { return Ok(None) };
+    if 20 + 16 * (root.len() + leaf.len()) > PAYLOAD { return Ok(None); }
+    for (j, (_, p)) in root.iter_mut().enumerate() {
+        if i != j { *p = self.materialize(*p)?; }
+    }
+    let id = self.pages.count().checked_add(1).ok_or_else(bad)?;
+    root[i].1 = id | EMBEDDED;
+    let mut b = Vec::with_capacity(PAYLOAD);
+    b.extend(version.to_le_bytes());
+    b.extend(parent.to_le_bytes());
+    b.extend((root.len() as u16).to_le_bytes());
+    b.extend((i as u16).to_le_bytes());
+    for (k,p) in root.into_iter().chain(leaf) {
+        b.extend(u64::try_from(k).map_err(|_| bad())?.to_le_bytes());
+        b.extend(p.to_le_bytes());
+    }
+    self.pages.append_buffered(11, &b).map(Some)
+}
+
+fn compact_checkpoint(&mut self, version: u64, parent: u64, rows: &[(u128,u64)]) -> io::Result<u64> {
+    self.staging = true;
+    let staged = self.stage_compact(parent, rows);
+    self.staging = false;
+    let result = (|| {
+        let staged = staged?;
+        if let Some(candidates) = self.checkpoints.get(&(version, parent)) {
+            for &root in candidates.iter().rev() {
+                if self.matches_stage(staged, root).unwrap_or(false) { return Ok(root); }
+            }
+            // Pre-existing formats or different split layouts require full validation.
+            let values: Vec<_> = rows.iter().map(|&(_,v)| self.load_value(v)).collect::<io::Result<_>>()?;
+            let entries: Vec<_> = rows.iter().zip(&values).map(|(&(k,_),v)| (k,v.as_slice())).collect();
+            for root in candidates.clone().into_iter().rev() {
+                if self.matches_delta(parent, root, &entries).unwrap_or(false) { return Ok(root); }
+            }
+        }
+        let root = if let Some(id) = self.packed_root(version, parent, staged)? { id }
+        else {
+            let id = self.materialize(staged)?;
+            let mut b = Vec::with_capacity(24);
+            for n in [version, parent, id] { b.extend(n.to_le_bytes()); }
+            self.pages.append_buffered(5, &b)?;
+            id
+        };
+        self.pages.flush()?;
+        self.checkpoints.entry((version,parent)).or_default().push(root);
+        Ok(root)
+    })();
+    self.staged.clear();
+    result
+}
+
 // Journal replay may use an authenticated parent value and its exact suffix.
 pub(crate) fn checkpoint_stored(&mut self,version:u64,parent:u64,entries:&[(u128,Arc<crate::StoredValue>)])->io::Result<u64>{
  self.discover_checkpoints()?;
+ if !entries.is_empty() {
+     let rows: Option<Vec<_>> = entries.iter().map(|(k, v)| {
+         if v.prefix.is_some() { return None; }
+         compact(&v.suffix).map(|p| (*k, p))
+     }).collect();
+     if let Some(rows) = rows { return self.compact_checkpoint(version, parent, &rows); }
+ }
  if self.checkpoints.contains_key(&(version,parent)){let full:Vec<_>=entries.iter().map(|(k,v)|(*k,v.bytes())).collect();return self.checkpoint(version,parent,full.iter().map(|(k,v)|(*k,v.as_ref())))}
  let mut root=parent;self.staging=true;
- let result=(||->io::Result<u64>{for(k,v)in entries{let old=self.value_id(root,*k)?;if v.prefix.is_some()&&old!=0&&old&(INLINE|SLOT|STAGED)==0{let suffix=self.store_chunks(&v.suffix)?;let mut b=old.to_le_bytes().to_vec();b.extend(suffix.to_le_bytes());let kind=if *k>>64==2{if let Some((lo,hi))=crate::temporal::chunk_bounds(&v.suffix)?{b.extend(lo.to_le_bytes());b.extend(hi.to_le_bytes());10}else{6}}else{6};let next=self.pages.append_buffered(kind,&b)?;root=self.insert(root,*k,next)?;}else{root=self.put_buffered(root,*k,&v.bytes())?;}}Ok(root)})();
+ let result=(||->io::Result<u64>{for(k,v)in entries{let old=self.value_id(root,*k)?;if v.prefix.is_some()&&old!=0&&old&(WORD|INLINE|SLOT|STAGED)==0{let suffix=self.store_chunks(&v.suffix)?;let mut b=old.to_le_bytes().to_vec();b.extend(suffix.to_le_bytes());let kind=if *k>>64==2{if let Some((lo,hi))=crate::temporal::chunk_bounds(&v.suffix)?{b.extend(lo.to_le_bytes());b.extend(hi.to_le_bytes());10}else{6}}else{6};let next=self.pages.append_buffered(kind,&b)?;root=self.insert(root,*k,next)?;}else{root=self.put_buffered(root,*k,&v.bytes())?;}}Ok(root)})();
  self.staging=false;let result=result.and_then(|id|{self.flush_small()?;self.materialize(id)});self.staged.clear();self.small.clear();self.small_ids.clear();let root=result?;
  let mut b=Vec::new();for n in [version,parent,root]{b.extend(n.to_le_bytes());}self.pages.append_buffered(5,&b)?;self.pages.flush()?;self.checkpoints.entry((version,parent)).or_default().push(root);Ok(root)
 }
-fn put_buffered(&mut self,root:u64,k:u128,value:&[u8])->io::Result<u64>{if value.len()>64*1024*1024{return Err(bad())}let existing=self.value_id(root,k)?;if existing!=0&&self.load_value(existing)?.as_slice()==value{return Ok(root)}if value.len()<=7{return self.insert(root,k,inline(value))}if value.len()<=SMALL{let id=STAGED|self.small.len() as u64;self.small.push(value.to_vec());return self.insert(root,k,id)}let old=existing;let next=if old!=0&&old&(INLINE|SLOT|STAGED)==0{let previous=self.load_value(old)?;if value==previous.as_slice(){old}else if value.starts_with(&previous){let suffix=self.store_chunks(&value[previous.len()..])?;let mut b=old.to_le_bytes().to_vec();b.extend(suffix.to_le_bytes());self.pages.append_buffered(6,&b)?}else{self.store_chunks(value)?}}else{self.store_chunks(value)?};self.insert(root,k,next)}
+fn put_buffered(&mut self,root:u64,k:u128,value:&[u8])->io::Result<u64>{if value.len()>64*1024*1024{return Err(bad())}let existing=self.value_id(root,k)?;if existing!=0&&self.load_value(existing)?.as_slice()==value{return Ok(root)}if let Some(word)=compact(value){return self.insert(root,k,word)}if value.len()<=SMALL{let id=STAGED|self.small.len() as u64;self.small.push(value.to_vec());return self.insert(root,k,id)}let old=existing;let next=if old!=0&&old&(WORD|INLINE|SLOT|STAGED)==0{let previous=self.load_value(old)?;if value==previous.as_slice(){old}else if value.starts_with(&previous){let suffix=self.store_chunks(&value[previous.len()..])?;let mut b=old.to_le_bytes().to_vec();b.extend(suffix.to_le_bytes());self.pages.append_buffered(6,&b)?}else{self.store_chunks(value)?}}else{self.store_chunks(value)?};self.insert(root,k,next)}
 fn account_fragment(total: usize, len: usize) -> io::Result<usize> {
     if len == 0 { return Err(bad()); }
     total.checked_add(len).filter(|&n| n <= crate::LIMIT).ok_or_else(bad)
@@ -112,7 +313,7 @@ pub(crate) fn temporal_at(&self, root: u64, key: u64, time: i64) -> io::Result<O
     let mut total = 0;
     // The outer Option distinguishes a matching tombstone from no match.
     let mut hit = None;
-    while id & (INLINE | SLOT | STAGED) == 0 {
+    while id & (WORD | INLINE | SLOT | STAGED) == 0 {
         let (kind, bytes) = self.pages.read(id)?;
         let expected = match kind {
             6 => 16,
@@ -212,6 +413,56 @@ mod temporal_descriptor_tests {
             assert_eq!(disk.temporal_at(root, 0, 0).unwrap_err().kind(), io::ErrorKind::InvalidData);
         }
         drop(disk);
+        std::fs::remove_file(path)
+    }
+}
+
+#[cfg(test)]
+mod packed_checkpoint_tests {
+    use super::*;
+    #[test]
+    fn word_boundaries_and_variable_lengths() {
+        for n in [0, 1, WORD - 1] {
+            let bytes = n.to_le_bytes();
+            assert_eq!(compact(&bytes), Some(WORD | n));
+        }
+        for n in [WORD, SLOT, INLINE, STAGED, u64::MAX] {
+            assert_eq!(compact(&n.to_le_bytes()), None);
+        }
+        for n in 0..=7 {
+            let v = vec![255; n];
+            assert_eq!(inline_bytes(compact(&v).unwrap()).unwrap(), v);
+        }
+    }
+
+    #[test]
+    fn shared_leaf_history_survives_splits_reopen_and_mixed_values() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!("chronos-packed-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut d = DiskIndex::open(&path)?;
+        let rows: Vec<_> = (0..1000u64).map(|k| (k as u128, WORD | k)).collect();
+        let first = d.compact_checkpoint(1, 0, &rows)?;
+        let count = d.pages.count();
+        let second = d.compact_checkpoint(2, first, &[(13, WORD | 99)])?;
+        assert_eq!(d.pages.count(), count + 1);
+        let third = d.compact_checkpoint(3, second, &[(900, WORD | 7)])?;
+        let fourth = d.put(third, 500, &[255; 8])?;
+        let count = d.pages.count();
+        drop(d);
+        let mut d = DiskIndex::open(&path)?;
+        d.discover_checkpoints()?;
+        assert_eq!(d.compact_checkpoint(1, 0, &rows)?, first);
+        assert_eq!(d.compact_checkpoint(2, first, &[(13, WORD | 99)])?, second);
+        assert_eq!(d.compact_checkpoint(3, second, &[(900, WORD | 7)])?, third);
+        assert_eq!(d.pages.count(), count);
+        for (root, x, y) in [(first,13u64,900u64),(second,99,900),(third,99,7),(fourth,99,7)] {
+            assert_eq!(d.get(root, 13)?, Some(x.to_le_bytes().to_vec()));
+            assert_eq!(d.get(root, 900)?, Some(y.to_le_bytes().to_vec()));
+        }
+        assert_eq!(d.get(fourth, 500)?, Some(vec![255; 8]));
+        assert_eq!(d.range(fourth, 0, 999)?.len(), 1000);
+        drop(d);
         std::fs::remove_file(path)
     }
 }
