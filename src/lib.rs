@@ -41,6 +41,15 @@ impl Snapshot{pub fn range(&self,lo:u64,hi:u64)->Vec<(u64,Arc<[u8]>)>{self.range
 use std::collections::{BTreeMap,BTreeSet};
 struct State{pending_index:Option<std::path::PathBuf>,index_path:Option<std::path::PathBuf>,disk:Option<disk_index::DiskIndex>,roots:Vec<u64>,deltas:Vec<Vec<(u128,Arc<StoredValue>)>>,file:File,versions:Vec<Snapshot>,parents:Vec<Vec<u64>>,branches:BTreeMap<String,u64>,poisoned:bool}
 pub struct Database{state:RwLock<State>,identity:Arc<()>}
+/// A deferred journal handle. Opening validates the file header and acquires the
+/// database lock; replay is performed once when the caller requests the database.
+pub struct DeferredDatabase{path:std::path::PathBuf,index:Option<std::path::PathBuf>,file:File}
+impl DeferredDatabase{
+ pub fn open(path:impl AsRef<Path>)->io::Result<Self>{let path=path.as_ref().to_path_buf();let mut file=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;file.try_lock().map_err(|e|io::Error::other(format!("database already locked or unavailable: {e}")))?;if file.metadata()?.len()==0{file.write_all(b"CHRONOS3")?;file.sync_all()?;}file.seek(SeekFrom::Start(0))?;let mut magic=[0;8];file.read_exact(&mut magic)?;if &magic!=b"CHRONOS3"{return Err(bad())}Ok(Self{path,index:None,file})}
+ pub fn with_index(mut self,path:impl AsRef<Path>)->Self{self.index=Some(path.as_ref().to_path_buf());self}
+ pub fn activate(self)->io::Result<Database>{let db=Database::replay_locked(self.file)?;if let Some(path)=self.index{db.state.write().unwrap().pending_index=Some(path);}Ok(db)}
+ pub fn path(&self)->&Path{&self.path}
+}
 pub struct Transaction{base:Snapshot,branch:String,identity:Arc<()>,writes:BTreeMap<u128,Arc<[u8]>>,appends:BTreeMap<u128,Vec<u8>>}
 impl Transaction{pub fn rollback(self){} pub fn get(&self,k:u64)->Option<Arc<[u8]>>{self.get_ns(k as u128)} fn get_ns(&self,k:u128)->Option<Arc<[u8]>>{{let old=self.writes.get(&k).cloned().or_else(||self.base.get_ns(k));if let Some(suffix)=self.appends.get(&k){let mut v=old.map_or_else(Vec::new,|v|v.to_vec());v.extend(suffix);Some(v.into())}else{old}}}pub fn put(&mut self,k:u64,v:Vec<u8>){self.put_ns(k as u128,v)} fn put_ns(&mut self,k:u128,v:Vec<u8>){self.appends.remove(&k);self.writes.insert(k,v.into());} fn append_ns(&mut self,k:u128,suffix:&[u8])->io::Result<()> {if suffix.is_empty(){return Ok(())}let base_len=self.writes.get(&k).map(|v|v.len()).or_else(||get(&self.base.root,k).map(|v|v.len)).unwrap_or(0);let pending=self.appends.get(&k).map_or(0,Vec::len);if base_len.checked_add(pending).and_then(|n|n.checked_add(suffix.len())).is_none_or(|n|n>LIMIT-20){return Err(bad())}self.appends.entry(k).or_default().extend_from_slice(suffix);Ok(())}}
 fn take<'a>(b:&mut &'a [u8],n:usize)->io::Result<&'a [u8]>{if n>b.len(){return Err(bad())}let (a,r)=b.split_at(n);*b=r;Ok(a)}
@@ -64,8 +73,11 @@ fn ancestors(s:&State,id:u64)->BTreeSet<u64>{let mut seen=BTreeSet::new();let mu
 #[derive(Clone,Copy,Debug)]pub enum Resolution{Reject,Ours,Theirs}
 impl Database{
  pub fn open(path:impl AsRef<Path>)->io::Result<Self>{
- let path=path.as_ref();let mut file=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+ let path=path.as_ref();let file=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
  file.try_lock().map_err(|e|io::Error::other(format!("database already locked or unavailable: {e}")))?;
+ Self::replay_locked(file)
+ }
+ fn replay_locked(mut file:File)->io::Result<Self>{
  if file.metadata()?.len()==0{file.write_all(b"CHRONOS3")?;file.sync_all()?;}
  file.seek(SeekFrom::Start(0))?;
  let mut magic=[0;8];file.read_exact(&mut magic)?;if &magic!=b"CHRONOS3"{return Err(bad())}
@@ -149,3 +161,5 @@ impl Transaction{fn range_ns(&self,ns:u128,lo:u64,hi:u64)->Vec<(u64,Arc<[u8]>)>{
 #[cfg(test)]mod shared_index_tests{use super::*;#[test]fn parallel_indexed_snapshots(){let p=std::env::temp_dir().join(format!("chronos-shared-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let q=p.with_extension("index");let db=Database::open_indexed(&p,&q).unwrap();let mut tx=db.begin();for k in 0..256u64{tx.put(k,k.to_le_bytes().to_vec());}let id=db.commit(tx).unwrap();std::thread::scope(|scope|{for _ in 0..8{let db=&db;scope.spawn(move||{for k in 0..256u64{assert_eq!(db.disk_get(id,k).unwrap(),Some(k.to_le_bytes().to_vec()));assert_eq!(db.read_at(id,k).unwrap(),Some(k.to_le_bytes().to_vec()));}});}});drop(db);std::fs::remove_file(p).unwrap();std::fs::remove_file(q).unwrap();}}
 
 #[cfg(test)]mod lazy_index_tests{use super::*;#[test]fn deferred_index_includes_intervening_commits(){let p=std::env::temp_dir().join(format!("chronos-lazy-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let q=p.with_extension("index");let db=Database::open_lazy_indexed(&p,&q).unwrap();assert!(!q.exists());let mut tx=db.begin();tx.put(1,b"lazy".to_vec());let id=db.commit(tx).unwrap();assert_eq!(db.read_at(id,1).unwrap(),Some(b"lazy".to_vec()));assert!(!q.exists());assert_eq!(db.disk_get(id,1).unwrap(),Some(b"lazy".to_vec()));assert!(q.exists());drop(db);std::fs::remove_file(p).unwrap();std::fs::remove_file(q).unwrap();}}
+
+#[cfg(test)]mod deferred_journal_tests{use super::*;#[test]fn activation_retains_lock_and_replays(){let p=std::env::temp_dir().join(format!("chronos-deferred-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));{let db=Database::open(&p).unwrap();let mut tx=db.begin();tx.put(7,b"history".to_vec());db.commit(tx).unwrap();}let deferred=DeferredDatabase::open(&p).unwrap();assert!(Database::open(&p).is_err());let db=deferred.activate().unwrap();assert_eq!(db.read_at(1,7).unwrap(),Some(b"history".to_vec()));assert!(Database::open(&p).is_err());drop(db);std::fs::remove_file(p).unwrap();}}
