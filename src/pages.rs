@@ -32,6 +32,31 @@ pub(crate) fn read_at(f: &File, mut b: &mut [u8], mut off: u64) -> io::Result<()
 pub(crate) fn read_at(_f: &File, _b: &mut [u8], _off: u64) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
+#[cfg(unix)]
+pub(crate) fn write_at(f: &File, b: &[u8], off: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    f.write_all_at(b, off)
+}
+#[cfg(windows)]
+pub(crate) fn write_at(f: &File, mut b: &[u8], mut off: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !b.is_empty() {
+        match f.seek_write(b, off) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                off += n as u64;
+                b = &b[n..]
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn write_at(_f: &File, _b: &[u8], _off: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 pub const PAGE_SIZE: usize = 4096;
 pub const PAYLOAD: usize = PAGE_SIZE - 16;
 fn bad() -> io::Error {
@@ -150,11 +175,8 @@ impl Pages {
         let offset = (self.persisted_count() + 1)
             .checked_mul(PAGE_SIZE as u64)
             .ok_or_else(bad)?;
-        if let Err(e) = self
-            .file
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| self.file.write_all(&self.pending))
-        {
+        // Positional write: read handles share this file's cursor on Windows.
+        if let Err(e) = write_at(&self.file, &self.pending, offset) {
             self.poisoned = true;
             return Err(e);
         }
@@ -315,6 +337,54 @@ mod write_batch_tests {
         assert_eq!(pages.count(), 2 * n + 1);
         for i in 1..=pages.count() {
             assert_eq!(pages.read(i)?.1, i.to_le_bytes());
+        }
+        drop(pages);
+        std::fs::remove_file(path)
+    }
+}
+
+#[cfg(test)]
+mod reader_handle_tests {
+    use super::*;
+    #[test]
+    fn reads_never_disturb_concurrent_writes() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "chronos-reader-handle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut pages = Pages::open(&path)?;
+        let reader = pages.reader()?;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| -> io::Result<()> {
+            s.spawn(|| {
+                // Hammer every durable page while the writer appends. On
+                // Windows positional reads move the shared cursor, so a writer
+                // that relied on the cursor would misplace pages.
+                while !done.load(Ordering::Relaxed) {
+                    for id in 1..=reader.count() {
+                        assert_eq!(reader.read(id).unwrap().1, id.to_le_bytes());
+                    }
+                }
+            });
+            for i in 1..=2000u64 {
+                pages.append_buffered(1, &i.to_le_bytes())?;
+                if i % 7 == 0 {
+                    pages.flush()?;
+                }
+            }
+            pages.flush()?;
+            done.store(true, Ordering::Relaxed);
+            Ok(())
+        })?;
+        drop(reader);
+        drop(pages);
+        let pages = Pages::open(&path)?;
+        for id in 1..=2000u64 {
+            assert_eq!(pages.read(id)?.1, id.to_le_bytes());
         }
         drop(pages);
         std::fs::remove_file(path)
