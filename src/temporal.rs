@@ -13,16 +13,16 @@ pub fn assert_valid(tx:&mut Transaction,key:u64,a:Assertion)->io::Result<()>{
 
 }
 pub fn assertions(s:&Snapshot,key:u64)->io::Result<Vec<Assertion>>{match s.get_ns(crate::TEMP|key as u128){Some(b)=>decode(&b),None=>Ok(Vec::new())}}
-pub fn valid_at(s:&Snapshot,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{valid_raw(s.get_ns(crate::TEMP|key as u128),time)}
+pub fn valid_at(s:&Snapshot,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{{let raw=crate::get(&s.root,crate::TEMP|key as u128);let mut p=raw.as_deref();let mut result=None;let mut found=false;while let Some(chunk)=p{let mut local=None;let mut matched=false;scan(&chunk.suffix,|from,until,value|{if from<=time&&time<until{matched=true;local=value;}})?;if matched&&!found{result=local.map(|v|v.to_vec());found=true;}p=chunk.prefix.as_deref();}Ok(result)}}
 pub(crate) fn transaction_valid_at(tx:&Transaction,key:u64,time:i64)->io::Result<Option<Vec<u8>>>{valid_raw(tx.get_ns(crate::TEMP|key as u128),time)}
 fn valid_raw(raw:Option<std::sync::Arc<[u8]>>,time:i64)->io::Result<Option<Vec<u8>>>{if let Some(b)=raw{let mut result=None;scan(&b,|from,until,value|{if from<=time&&time<until{result=value;}})?;Ok(result.map(|v|v.to_vec()))}else{Ok(None)}}
 pub fn history(db:&Database,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{
  if from>until||until>db.latest_id(){return Err(invalid())}
- let mut previous=if from==0{None}else{db.snapshot(from-1).ok_or_else(invalid)?.get_ns(crate::TEMP|key as u128)};if let Some(b)=&previous{scan(b,|_,_,_|{})?;}let mut out=Vec::new();
- for id in from..=until{let raw=db.snapshot(id).ok_or_else(invalid)?.get_ns(crate::TEMP|key as u128);if raw==previous{continue}let a=match &raw{Some(b)=>decode(b)?,None=>Vec::new()};if !(a.is_empty()&&previous.as_ref().map_or(true,|b|b.is_empty())){out.push((id,a));}previous=raw;}Ok(out)
+ let mut previous=if from==0{None}else{crate::get(&db.snapshot(from-1).ok_or_else(invalid)?.root,crate::TEMP|key as u128)};if let Some(b)=&previous{scan(&b.bytes(),|_,_,_|{})?;}let mut out=Vec::new();
+ for id in from..=until{let raw=crate::get(&db.snapshot(id).ok_or_else(invalid)?.root,crate::TEMP|key as u128);if raw==previous{continue}let a=match &raw{Some(b)=>decode(&b.bytes())?,None=>Vec::new()};if !(a.is_empty()&&previous.as_ref().map_or(true,|b|b.len==0)){out.push((id,a));}previous=raw;}Ok(out)
 }
 
-pub fn branch_history(db:&Database,branch:&str,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{if from>until||until>db.latest_id(){return Err(invalid())}let mut previous_raw:Option<std::sync::Arc<[u8]>>=None;let mut out=Vec::new();for id in db.lineage(branch)?{if id>until{break}let snap=db.snapshot(id).ok_or_else(invalid)?;let raw=snap.get_ns(crate::TEMP|key as u128);if raw==previous_raw{continue}let a=match &raw{Some(v)=>decode(v)?,None=>Vec::new()};if id>=from&&!(a.is_empty()&&previous_raw.as_ref().map_or(true,|b|b.is_empty())){out.push((id,a));}previous_raw=raw;}Ok(out)}
+pub fn branch_history(db:&Database,branch:&str,key:u64,from:u64,until:u64)->io::Result<Vec<(u64,Vec<Assertion>)>>{if from>until||until>db.latest_id(){return Err(invalid())}let mut previous_raw:Option<std::sync::Arc<crate::StoredValue>>=None;let mut out=Vec::new();for id in db.lineage(branch)?{if id>until{break}let snap=db.snapshot(id).ok_or_else(invalid)?;let raw=crate::get(&snap.root,crate::TEMP|key as u128);if raw==previous_raw{continue}let a=match &raw{Some(v)=>decode(&v.bytes())?,None=>Vec::new()};if id>=from&&!(a.is_empty()&&previous_raw.as_ref().map_or(true,|b|b.len==0)){out.push((id,a));}previous_raw=raw;}Ok(out)}
 
  /// Return disjoint effective intervals, applying later assertions first.
  /// The result preserves tombstones and excludes unasserted gaps.
