@@ -1,0 +1,58 @@
+name: Integrated release qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/chronos-engine]
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --all-targets
+      - run: cargo test --release --all-targets
+      - run: cargo build --release --all-targets
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          set -o pipefail
+          mkdir evidence
+          git rev-parse HEAD > evidence/commit.txt
+          rustc -Vv > evidence/environment.txt
+          lscpu >> evidence/environment.txt
+          cargo build --release --examples
+          target/release/examples/benchmark "$RUNNER_TEMP/million.db" | tee evidence/million.txt
+          target/release/examples/extended "$RUNNER_TEMP/extended.db" 10000 | tee evidence/extended.txt
+          for n in 100 500 1000; do
+            /usr/bin/time -v -o "evidence/history-$n.resources" target/release/examples/history_amplification "$RUNNER_TEMP/history-$n.db" "$n" | tee "evidence/history-$n.txt"
+          done
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+          cc -O3 benchmarks/native_sqlite.c -lsqlite3 -o "$RUNNER_TEMP/sqlite-bench"
+          for n in 10000 100000; do
+            /usr/bin/time -v -o "evidence/chronos-$n.resources" target/release/examples/native_comparison "$RUNNER_TEMP/chronos-$n.db" "$n" | tee "evidence/chronos-$n.txt"
+            /usr/bin/time -v -o "evidence/sqlite-$n.resources" "$RUNNER_TEMP/sqlite-bench" "$RUNNER_TEMP/sqlite-$n.db" "$n" | tee "evidence/sqlite-$n.txt"
+            stat -c '%n %s' "$RUNNER_TEMP/chronos-$n.db" "$RUNNER_TEMP/chronos-$n.db.pages" "$RUNNER_TEMP/sqlite-$n.db" > "evidence/storage-$n.txt"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-evidence
+          path: evidence/
+  gate:
+    runs-on: ubuntu-latest
+    needs: [verify, benchmark]
+    if: always()
+    steps:
+      - run: |
+          test "${{ needs.verify.result }}" = success
+          test "${{ needs.benchmark.result }}" = success

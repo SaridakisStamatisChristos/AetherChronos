@@ -1,0 +1,39 @@
+name: Campaign F qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/v0.2-storage-performance]
+    paths:
+      - 'qualification/**'
+      - 'tests/campaign_f.rs'
+      - '.github/workflows/campaign-f.yml'
+      - 'src/**'
+      - 'examples/**'
+      - 'Cargo.*'
+permissions:
+  contents: read
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable
+      - run: rustup override set stable
+      - run: cargo test --all-targets
+      - run: cargo test --release --all-targets
+      - run: cargo build --release --examples
+      - run: cargo build --offline --release --manifest-path qualification/Cargo.toml
+      - run: python qualification/run.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: campaign-f-${{ matrix.os }}-${{ github.sha }}
+          path: results/
+          if-no-files-found: warn

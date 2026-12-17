@@ -1,0 +1,29 @@
+name: Historical storage benchmark
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'examples/history_amplification.rs'
+      - '.github/workflows/history-benchmark.yml'
+jobs:
+  history:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          set -o pipefail
+          mkdir results
+          rustc -Vv > results/environment.txt
+          uname -a >> results/environment.txt
+          lscpu >> results/environment.txt
+          cargo build --release --example history_amplification
+          for n in 100 500 1000; do
+            /usr/bin/time -v -o "results/resources-$n.txt" target/release/examples/history_amplification "$RUNNER_TEMP/history-$n.db" "$n" | tee "results/history-$n.txt"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: historical-storage-results
+          path: results/
