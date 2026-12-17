@@ -106,7 +106,7 @@ impl Database{
  pub fn index_enabled(&self)->bool{self.state.read().unwrap().disk.is_some()}
  pub fn read_at(&self,id:u64,key:u64)->io::Result<Option<Vec<u8>>>{self.read_ns(id,key as u128)} fn read_ns(&self,id:u64,key:u128)->io::Result<Option<Vec<u8>>>{let i=usize::try_from(id).map_err(|_|bad())?;let s=self.state.read().unwrap();let root=*s.roots.get(i).ok_or_else(bad)?;if let Some(d)=s.disk.as_ref(){if let Ok(v)=d.get_ns(root,key){return Ok(v)}drop(s);let mut s=self.state.write().unwrap();if let Some(d)=s.disk.as_ref(){if let Ok(v)=d.get_ns(s.roots[i],key){return Ok(v)}s.disk=None;}return Ok(s.versions[i].get_ns(key).map(|v|v.to_vec()))}Ok(s.versions[i].get_ns(key).map(|v|v.to_vec()))}
  pub fn export_snapshot(&self,id:u64,mut out:impl Write)->io::Result<()>{let s=self.snapshot(id).ok_or_else(bad)?;let mut all=BTreeSet::new();keys(&s.root,&mut all);out.write_all(b"CHREXP02")?;out.write_all(&(all.len() as u64).to_le_bytes())?;for k in all{let v=s.get_ns(k).ok_or_else(bad)?;let mut b=Vec::new();encode(&mut b,k,&v)?;out.write_all(&b)?;out.write_all(&crc(&b).to_le_bytes())?;}Ok(())}
- pub fn import_snapshot(&self,branch:&str,mut input:impl Read)->io::Result<u64>{let mut h=[0;16];input.read_exact(&mut h)?;if &h[..8]!=b"CHREXP02"{return Err(bad())}let count=u64::from_le_bytes(h[8..].try_into().unwrap());if count> (LIMIT/20) as u64{return Err(bad())}let mut tx=self.begin_branch(branch)?;let mut total=0usize;for _ in 0..count{let mut head=[0;20];input.read_exact(&mut head)?;let k=u128::from_le_bytes(head[..16].try_into().unwrap());if k>>64>2{return Err(bad())}let n=u32::from_le_bytes(head[16..].try_into().unwrap()) as usize;total=total.checked_add(20+n).ok_or_else(bad)?;if total>LIMIT-300||tx.writes.contains_key(&k){return Err(bad())}let mut v=vec![0;n];input.read_exact(&mut v)?;let mut check=[0;4];input.read_exact(&mut check)?;let mut b=head.to_vec();b.extend(&v);if crc(&b)!=u32::from_le_bytes(check){return Err(bad())}if k>>64==2{temporal::validate_bytes(&v)?;}tx.put_ns(k,v);}relational::validate_transaction(&tx)?;let mut tail=[0;1];if input.read(&mut tail)?!=0{return Err(bad())}self.commit(tx)}
+ pub fn import_snapshot(&self,branch:&str,mut input:impl Read)->io::Result<u64>{let mut h=[0;16];input.read_exact(&mut h)?;if &h[..8]!=b"CHREXP02"{return Err(bad())}let count=u64::from_le_bytes(h[8..].try_into().unwrap());if count> (LIMIT/20) as u64{return Err(bad())}let mut tx=self.begin_branch(branch)?;let mut total=0usize;for _ in 0..count{let mut head=[0;20];input.read_exact(&mut head)?;let k=u128::from_le_bytes(head[..16].try_into().unwrap());if k>>64>2{return Err(bad())}let n=u32::from_le_bytes(head[16..].try_into().unwrap()) as usize;total=total.checked_add(head.len()).and_then(|size|size.checked_add(n)).ok_or_else(bad)?;if total>LIMIT-300||tx.writes.contains_key(&k){return Err(bad())}let mut v=vec![0;n];input.read_exact(&mut v)?;let mut check=[0;4];input.read_exact(&mut check)?;let mut b=head.to_vec();b.extend(&v);if crc(&b)!=u32::from_le_bytes(check){return Err(bad())}if k>>64==2{temporal::validate_bytes(&v)?;}tx.put_ns(k,v);}relational::validate_transaction(&tx)?;let mut tail=[0;1];if input.read(&mut tail)?!=0{return Err(bad())}self.commit(tx)}
  pub fn branches(&self)->Vec<(String,u64)>{self.state.read().unwrap().branches.iter().map(|(k,v)|(k.clone(),*v)).collect()}
  pub fn journal_bytes(&self)->io::Result<u64>{Ok(self.state.write().unwrap().file.metadata()?.len())}
  pub fn lineage(&self,branch:&str)->io::Result<Vec<u64>>{let s=self.state.read().unwrap();let mut id=*s.branches.get(branch).ok_or_else(bad)?;let mut out=vec![id];while let Some(&p)=s.parents[id as usize].first(){id=p;out.push(id);}out.reverse();Ok(out)}
@@ -172,3 +172,30 @@ impl Transaction{fn range_ns(&self,ns:u128,lo:u64,hi:u64)->Vec<(u64,Arc<[u8]>)>{
 #[cfg(test)]mod deferred_journal_tests{use super::*;#[test]fn activation_retains_lock_and_replays(){let p=std::env::temp_dir().join(format!("chronos-deferred-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));{let db=Database::open(&p).unwrap();let mut tx=db.begin();tx.put(7,b"history".to_vec());db.commit(tx).unwrap();}let deferred=DeferredDatabase::open(&p).unwrap();assert!(Database::open(&p).is_err());let db=deferred.activate().unwrap();assert_eq!(db.read_at(1,7).unwrap(),Some(b"history".to_vec()));assert!(Database::open(&p).is_err());drop(db);std::fs::remove_file(p).unwrap();}}
 
 #[cfg(test)]mod indexed_temporal_query_tests{use super::*;#[test]fn indexed_history_matches_snapshot_with_tombstones(){let p=std::env::temp_dir().join(format!("chronos-temporal-query-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let idx=p.with_extension("idx");{let db=Database::open_indexed(&p,&idx).unwrap();for i in 0..12{let mut tx=db.begin();temporal::assert_valid(&mut tx,7,temporal::Assertion{from:i,until:i+5,value:if i%3==0{None}else{Some(vec![i as u8;256])}}).unwrap();db.commit(tx).unwrap();}for id in 0..=12{for t in -1..20{assert_eq!(db.valid_at(id,7,t).unwrap(),temporal::valid_at(&db.snapshot(id).unwrap(),7,t).unwrap());}}}{let db=Database::open_indexed(&p,&idx).unwrap();for id in 0..=12{for t in -1..20{assert_eq!(db.valid_at(id,7,t).unwrap(),temporal::valid_at(&db.snapshot(id).unwrap(),7,t).unwrap());}}}std::fs::remove_file(p).unwrap();std::fs::remove_file(idx).unwrap();}}
+
+#[cfg(test)]
+mod snapshot_length_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_record_is_rejected_before_reading_payload() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "chronos-snapshot-length-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let db = Database::open(&path)?;
+        let before = db.journal_bytes()?;
+        for size in [crate::LIMIT as u32, u32::MAX] {
+            let mut input = b"CHREXP02".to_vec();
+            input.extend(1u64.to_le_bytes());
+            input.extend(0u128.to_le_bytes());
+            input.extend(size.to_le_bytes());
+            let err = db.import_snapshot("main", input.as_slice()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(db.latest_id(), 0);
+            assert_eq!(db.journal_bytes()?, before);
+        }
+        drop(db);
+        std::fs::remove_file(path)
+    }
+}
