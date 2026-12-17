@@ -138,8 +138,11 @@ fn legacy_journal_rebuild_and_every_last_frame_cut() -> io::Result<()> {
     let db = Database::open_managed(&path)?;
     assert_eq!(db.disk_get(1, 7)?, Some(vec![1,2,3]));
     assert_eq!(db.disk_get(2, 7)?, Some(vec![4,5,6]));
+    db.verify_replay()?;
+    // Windows enforces the journal lock across handles in the same process.
+    drop(db);
     assert!(fs::read(&path)?.starts_with(&before));
-    db.verify_replay()
+    Ok(())
 }
 
 #[test]
